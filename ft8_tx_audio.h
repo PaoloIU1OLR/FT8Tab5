@@ -37,8 +37,8 @@
 #include <math.h>
 #include <esp_heap_caps.h>
 extern "C" {
-  #include "ft8/constants.h"
-  #include "ft8/encode.h"
+  #include "src/ft8/constants.h"
+  #include "src/ft8/encode.h"
 }
 
 namespace ft8tx {

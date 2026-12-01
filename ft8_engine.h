@@ -45,11 +45,11 @@
 #include <string.h>
 #include <stdint.h>
 
-#include <ft8/decode.h>
-#include <ft8/encode.h>
-#include <ft8/message.h>
-#include <ft8/constants.h>
-#include <common/monitor.h>
+#include "src/ft8/decode.h"
+#include "src/ft8/encode.h"
+#include "src/ft8/message.h"
+#include "src/ft8/constants.h"
+#include "src/common/monitor.h"
 
 #include "ft8_audio_source.h"
 #include "ft8_tx_audio.h"
