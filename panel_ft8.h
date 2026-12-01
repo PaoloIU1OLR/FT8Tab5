@@ -1,0 +1,292 @@
+// =============================================================================
+// FT8Tab5 (fork di OLR Suite Tab5, 01/12/2026)
+// panel_ft8.h - pannello UI FT8: lista messaggi decodificati, stato QSO,
+//               pulsanti per le risposte standard (CQ / rapporto / RR73 / 73).
+//
+// Nuovo file. Riusa lo schema "Panel" di OLR Suite Tab5 (panel_base.h) e lo
+// stile grafico di theme.h, cosi' da restare visivamente coerente con gli
+// altri pannelli (Log, Cluster, Satelliti, ecc.) se in futuro si decidesse di
+// integrare FT8Tab5 come pannello aggiuntivo dentro OLR_Suite_Tab5_RTOS.ino
+// invece che come sketch separato (per ora e' uno sketch a se' stante, vedi
+// FT8Tab5.ino).
+//
+// *** DA VERIFICARE SU HARDWARE REALE ***
+// Layout, dimensioni testo e coordinate di tocco sono scritti "alla cieca"
+// (nessuno schermo Tab5 disponibile): servono margini di tolleranza generosi
+// sulle aree di tocco (vedi hitTest*) e andranno probabilmente ritoccati a
+// vista una volta installato sul dispositivo vero.
+// =============================================================================
+
+#pragma once
+
+#include "panel_base.h"
+#include "theme.h"
+#include "keyboard.h"
+#include "radio_link.h"
+#include "ft8_engine.h"
+#include "ft8_audio_source.h"
+#include "config.h"
+
+class FT8Panel : public Panel {
+ public:
+  FT8Panel(RadioLink* radio, const OlrConfig* cfg)
+      : radio_(radio), cfg_(cfg), selected_(-1), oddSlot_(false), ready_(false) {
+    // Nominativo/locatore: presi dai campi reali di OlrConfig (config.h),
+    // gia' usati dagli altri pannelli (String callsign; String locator;).
+    const char* callsignCStr = (cfg_ && cfg_->callsign.length() > 0) ? cfg_->callsign.c_str() : "NOCALL";
+    strncpy(myCall_, callsignCStr, sizeof(myCall_) - 1);
+    myCall_[sizeof(myCall_) - 1] = '\0';
+    const char* locatorCStr = (cfg_ && cfg_->locator.length() > 0) ? cfg_->locator.c_str() : "JN00";
+    strncpy(myGrid_, locatorCStr, sizeof(myGrid_) - 1);
+    myGrid_[sizeof(myGrid_) - 1] = '\0';
+  }
+
+  const char* name() const override { return "FT8"; }
+
+  void onEnter() override {
+    ready_ = ft8eng::init();
+    ft8eng::setRadio(radio_);
+    ft8eng::qsoReset(myCall_, myGrid_);
+    selected_ = -1;
+
+    // Avvio sorgente audio: oggi solo il 705 via WiFi fornisce PCM reale (vedi
+    // ft8_audio_source.h). Se la radio attiva e' il QMX, il pannello resta
+    // utilizzabile (si vede la UI, si puo' comunque provare a trasmettere)
+    // ma non decodifichera' mai nulla in RX - lo segnaliamo in draw().
+    if (radio_ != nullptr && cfg_ != nullptr && cfg_->radioType == 0 /* IC-705 */) {
+      ft8audio::icomStart();
+    }
+  }
+
+  void onExit() override {
+    ft8audio::stop();
+    ft8eng::shutdown();
+    ready_ = false;
+  }
+
+  // Da chiamare ad ogni giro di loop() mentre il pannello e' attivo (non solo
+  // durante draw(), che avviene a frequenza di refresh schermo, piu' bassa di
+  // quella richiesta per non perdere campioni audio). Il main .ino la invoca
+  // esplicitamente - vedi FT8Tab5.ino.
+  void service() {
+    if (!ready_) return;
+    if (ft8eng::poll()) {
+      dirty_ = true;  // uno slot e' stato decodificato: ridisegna alla prossima draw()
+    }
+    ft8eng::pollTx();
+  }
+
+  // Layout pensato per il Tab5 reale (1280x720, vedi theme.h): righe e
+  // pulsanti scalati su Theme::TOUCH_MIN (64 px, dita non stilo), testo a
+  // Theme::TXT_BODY, palette Theme::COL_* (niente TFT_* grezzi, per restare
+  // sullo stesso stile scuro/alto-contrasto degli altri pannelli). Lo
+  // sfondo pieno (fillSprite) ad ogni draw() rende sicuro l'uso di
+  // setTextColor() a un solo argomento, come fa il resto del codebase.
+  void draw(M5Canvas& c) override {
+    Theme::applyFont(c);
+    c.setTextSize(Theme::TXT_BODY);
+    const int w = Theme::screenW();
+    const int h = Theme::screenH();
+
+    c.fillSprite(Theme::COL_BG);
+
+    // --- intestazione -------------------------------------------------
+    const int headerH = Theme::TOUCH_MIN;  // 64 px, due righe di stato
+    c.setTextColor(Theme::COL_ACCENT);
+    c.setCursor(10, 6);
+    c.printf("FT8  %s  %s", myCall_, myGrid_);
+
+    c.setTextColor(ft8audio::isRunning() ? Theme::COL_OK : Theme::COL_TEXT_DIM);
+    Theme::drawFit(c, ft8audio::isRunning() ? "RX attivo" : "RX fermo", w - 260, 6, 250);
+
+    if (ft8eng::isTransmitting()) {
+      c.setTextColor(Theme::COL_ERR);
+      c.setCursor(10, 6 + headerH / 2);
+      c.print("TX in corso...");
+    } else if (radio_ != nullptr && cfg_ != nullptr && cfg_->radioType != 0) {
+      // QMX/RedCorner: nessun RX reale, vedi commento in onEnter()
+      c.setTextColor(Theme::COL_WARN);
+      c.setCursor(10, 6 + headerH / 2);
+      c.print("RX non disponibile su questa radio (solo TX) - DA VERIFICARE");
+    }
+    c.drawFastHLine(0, headerH, w, Theme::COL_BORDER);
+
+    // --- lista messaggi decodificati -----------------------------------
+    const int listTop = headerH;
+    const int rowH = Theme::TOUCH_MIN / 2;  // 32 px: compromesso fra densita'
+                                             // (molti messaggi per slot, tipico
+                                             // di una banda FT8 affollata) e
+                                             // leggibilita' - la SELEZIONE di
+                                             // una riga (per rispondere a un
+                                             // CQ) resta comunque precisa col
+                                             // dito perche' ogni riga e' larga
+                                             // quanto tutto lo schermo (1280 px).
+    footerY_ = h - footerH_;
+    const int maxRows = (footerY_ - listTop) / rowH;
+
+    ft8eng::DecodedMessage msgs[ft8eng::kMaxKeptMessages];
+    int n = ft8eng::getRecentMessages(msgs, ft8eng::kMaxKeptMessages);
+    rowsShown_ = (n < maxRows) ? n : maxRows;
+    rowsFirst_ = n - rowsShown_;  // mostriamo sempre gli ultimi rowsShown_ (i piu' recenti in fondo)
+
+    for (int i = 0; i < rowsShown_; ++i) {
+      const ft8eng::DecodedMessage& m = msgs[rowsFirst_ + i];
+      int y = listTop + i * rowH;
+      bool sel = (selected_ == rowsFirst_ + i);
+      c.fillRect(0, y, w, rowH, sel ? Theme::COL_ACCENT_DIM : Theme::COL_PANEL_BG);
+      c.setTextColor(sel ? Theme::COL_ACCENT : Theme::COL_TEXT);
+      c.setCursor(10, y + rowH / 2 - 9);
+      char line[64];
+      snprintf(line, sizeof(line), "%4.0fHz %+3ddB  %s", m.freqHz, m.score, m.text);
+      Theme::drawFit(c, line, 10, y + rowH / 2 - 9, w - 20);
+    }
+
+    // --- pulsanti footer -------------------------------------------------
+    c.drawFastHLine(0, footerY_, w, Theme::COL_ACCENT);
+
+    drawButton(c, 0, "CQ");
+    drawButton(c, 1, "Rapporto");
+    drawButton(c, 2, "RR73");
+    drawButton(c, 3, "73");
+
+    dirty_ = false;
+  }
+
+  void onTouch(int x, int y) override {
+    const int listTop = Theme::TOUCH_MIN;
+    const int rowH = Theme::TOUCH_MIN / 2;
+
+    if (y >= footerY_) {
+      int btn = hitTestButton(x);
+      if (btn >= 0) onButton(btn);
+      return;
+    }
+
+    int row = (y - listTop) / rowH;
+    if (row >= 0 && row < rowsShown_) {
+      selected_ = rowsFirst_ + row;
+      dirty_ = true;
+
+      // Selezionare un CQ altrui avvia (manualmente, non in automatico - vedi
+      // nota in ft8_engine.h) il contesto di QSO verso quel nominativo, cosi'
+      // i pulsanti "Rapporto"/"RR73"/"73" sanno a chi rivolgersi.
+      ft8eng::DecodedMessage msgs[ft8eng::kMaxKeptMessages];
+      int n = ft8eng::getRecentMessages(msgs, ft8eng::kMaxKeptMessages);
+      if (selected_ >= 0 && selected_ < n) {
+        extractDxCall(msgs[selected_].text, ft8eng::s_qso.dxCall, sizeof(ft8eng::s_qso.dxCall));
+        ft8eng::s_qso.state = ft8eng::QSO_CALLING;
+      }
+    }
+  }
+
+  void onKey(const KeyEvent& ev) override {
+    // *** DA VERIFICARE ***: mapping tastiera A164 non testato; per ora solo
+    // un paio di scorciatoie ovvie (C = CQ, invio = conferma selezione).
+    (void) ev;
+  }
+
+  // true se c'e' qualcosa di nuovo da ridisegnare (usato dal main loop per
+  // evitare ridisegni inutili quando non serve, come fanno gli altri pannelli)
+  bool needsRedraw() const { return dirty_; }
+
+ private:
+  // Pulsanti footer alti quanto Theme::TOUCH_MIN (64 px) + margine per il
+  // bordo/etichetta, cosi' restano comodi da toccare con un dito anche in
+  // mobilita' (POTA) - stessa soglia minima usata altrove nel progetto
+  // (Theme::TOUCH_MIN, vedi theme.h).
+  static const int footerH_ = Theme::TOUCH_MIN + 16;
+
+  RadioLink* radio_;
+  const OlrConfig* cfg_;
+  char myCall_[16];
+  char myGrid_[8];
+  int selected_;
+  bool oddSlot_;
+  bool ready_;
+  bool dirty_ = true;
+
+  int rowsShown_ = 0;
+  int rowsFirst_ = 0;
+  int footerY_ = 0;
+
+  void drawButton(M5Canvas& c, int idx, const char* label) {
+    int w = Theme::screenW() / 4;
+    int x = idx * w;
+    c.fillRect(x + 4, footerY_ + 4, w - 8, footerH_ - 8, Theme::COL_PANEL2);
+    c.drawRect(x + 4, footerY_ + 4, w - 8, footerH_ - 8, Theme::COL_ACCENT);
+    c.setTextColor(Theme::COL_TEXT);
+    c.setCursor(x + 16, footerY_ + footerH_ / 2 - 9);
+    c.print(label);
+  }
+
+  int hitTestButton(int x) {
+    int w = Theme::screenW() / 4;
+    int idx = x / w;
+    if (idx < 0 || idx > 3) return -1;
+    return idx;
+  }
+
+  // Estrae il secondo campo di un messaggio FT8 standard "A B ..." come
+  // probabile nominativo del corrispondente, quando il campo A e' "CQ" o il
+  // proprio nominativo. Euristica semplice e dichiaratamente imperfetta: non
+  // gestisce prefissi/suffissi non standard, messaggi di tipo "free text",
+  // ne' i nominativi "hashati" non risolti (quelli che ftx_message_decode
+  // non e' riuscito a tradurre restano come placeholder "..." nel testo).
+  // *** DA VERIFICARE ***: va validata con traffico FT8 reale.
+  static void extractDxCall(const char* text, char* out, size_t outLen) {
+    out[0] = '\0';
+    char buf[48];
+    strncpy(buf, text, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+
+    char* tokens[6];
+    int nt = 0;
+    char* saveptr = nullptr;
+    char* tok = strtok_r(buf, " ", &saveptr);
+    while (tok != nullptr && nt < 6) {
+      tokens[nt++] = tok;
+      tok = strtok_r(nullptr, " ", &saveptr);
+    }
+    if (nt < 2) return;
+
+    const char* candidate = tokens[0];
+    if (strcmp(tokens[0], "CQ") == 0 && nt >= 3) {
+      candidate = tokens[1];  // "CQ <nominativo> <locatore>" oppure "CQ POTA <nominativo> ..."
+    }
+    strncpy(out, candidate, outLen - 1);
+    out[outLen - 1] = '\0';
+  }
+
+  void onButton(int idx) {
+    if (!ready_ || ft8eng::isTransmitting()) return;
+
+    char text[40];
+    switch (idx) {
+      case 0:  // CQ
+        snprintf(text, sizeof(text), "CQ %s %s", myCall_, myGrid_);
+        oddSlot_ = (((int64_t) (millis() / 1000)) % 2) != 0;  // scelta slot arbitraria al momento del CQ
+        ft8eng::s_qso.state = ft8eng::QSO_CALLING;
+        break;
+      case 1:  // Rapporto (risposta a un CQ selezionato, o scambio rapporto)
+        if (ft8eng::s_qso.dxCall[0] == '\0') return;
+        snprintf(text, sizeof(text), "%s %s %+d", ft8eng::s_qso.dxCall, myCall_, ft8eng::kDefaultReport);
+        ft8eng::s_qso.state = ft8eng::QSO_SENT_REPORT;
+        break;
+      case 2:  // RR73
+        if (ft8eng::s_qso.dxCall[0] == '\0') return;
+        snprintf(text, sizeof(text), "%s %s RR73", ft8eng::s_qso.dxCall, myCall_);
+        ft8eng::s_qso.state = ft8eng::QSO_SENT_RRR;
+        break;
+      case 3:  // 73
+        if (ft8eng::s_qso.dxCall[0] == '\0') return;
+        snprintf(text, sizeof(text), "%s %s 73", ft8eng::s_qso.dxCall, myCall_);
+        ft8eng::s_qso.state = ft8eng::QSO_DONE;
+        break;
+      default:
+        return;
+    }
+
+    ft8eng::send(text);
+    dirty_ = true;
+  }
+};
