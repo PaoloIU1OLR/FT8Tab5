@@ -12,9 +12,26 @@
 //
 // *** DA VERIFICARE SU HARDWARE REALE ***
 // Layout, dimensioni testo e coordinate di tocco sono scritti "alla cieca"
-// (nessuno schermo Tab5 disponibile): servono margini di tolleranza generosi
-// sulle aree di tocco (vedi hitTest*) e andranno probabilmente ritoccati a
-// vista una volta installato sul dispositivo vero.
+// (nessuno schermo Tab5 disponibile al momento della prima stesura): servono
+// margini di tolleranza generosi sulle aree di tocco (vedi hitTest*) e
+// andranno probabilmente ritoccati a vista.
+//
+// 01/12/2026: riscritto per usare davvero la "shell" di OLR Suite Tab5
+// (Dashboard/sidebar + barra di stato, vedi FT8Tab5.ino) invece di disegnare
+// a schermo intero per conto proprio, su richiesta esplicita dell'utente
+// ("manterrei un layout preso dal nostro progetto tab5 in modo da poterlo
+// integrare li' in futuro"). Di conseguenza:
+//   - il canvas passato a draw() NON e' piu' tutto lo schermo, ma solo
+//     l'area del pannello (sidebar e barra di stato gia' tolte dal .ino) -
+//     quindi qui dentro si usa SEMPRE canvas.width()/height() (cache in
+//     panelW_/panelH_, usata anche da onTouch() che non riceve un canvas),
+//     mai Theme::screenW()/screenH() come nella primissima stesura;
+//   - il costruttore prende OlrConfig& e RadioLink** (non RadioLink*),
+//     stesso schema di LogPanel/ClusterPanel nel progetto originale: la
+//     radio attiva puo' cambiare a runtime dal pannello Settaggi (IC-705 <->
+//     QMX), e un puntatore singolo preso una volta sola sarebbe rimasto
+//     agganciato alla radio di quando il pannello FT8 e' stato aperto la
+//     prima volta.
 // =============================================================================
 
 #pragma once
@@ -29,23 +46,19 @@
 
 class FT8Panel : public Panel {
  public:
-  FT8Panel(RadioLink* radio, const OlrConfig* cfg)
-      : radio_(radio), cfg_(cfg), selected_(-1), oddSlot_(false), ready_(false) {
+  FT8Panel(OlrConfig &cfg, RadioLink **radioPtr)
+      : cfg_(cfg), radioPtr_(radioPtr), selected_(-1), oddSlot_(false), ready_(false) {
     // Nominativo/locatore: presi dai campi reali di OlrConfig (config.h),
     // gia' usati dagli altri pannelli (String callsign; String locator;).
-    const char* callsignCStr = (cfg_ && cfg_->callsign.length() > 0) ? cfg_->callsign.c_str() : "NOCALL";
-    strncpy(myCall_, callsignCStr, sizeof(myCall_) - 1);
-    myCall_[sizeof(myCall_) - 1] = '\0';
-    const char* locatorCStr = (cfg_ && cfg_->locator.length() > 0) ? cfg_->locator.c_str() : "JN00";
-    strncpy(myGrid_, locatorCStr, sizeof(myGrid_) - 1);
-    myGrid_[sizeof(myGrid_) - 1] = '\0';
+    refreshIdentity();
   }
 
   const char* name() const override { return "FT8"; }
 
   void onEnter() override {
+    refreshIdentity();  // il nominativo/locatore puo' essere cambiato in Settaggi da quando il pannello e' stato creato
     ready_ = ft8eng::init();
-    ft8eng::setRadio(radio_);
+    ft8eng::setRadio(*radioPtr_);
     ft8eng::qsoReset(myCall_, myGrid_);
     selected_ = -1;
 
@@ -53,7 +66,7 @@ class FT8Panel : public Panel {
     // ft8_audio_source.h). Se la radio attiva e' il QMX, il pannello resta
     // utilizzabile (si vede la UI, si puo' comunque provare a trasmettere)
     // ma non decodifichera' mai nulla in RX - lo segnaliamo in draw().
-    if (radio_ != nullptr && cfg_ != nullptr && cfg_->radioType == 0 /* IC-705 */) {
+    if (cfg_.radioType == 0 /* IC-705 */) {
       ft8audio::icomStart();
     }
   }
@@ -85,8 +98,14 @@ class FT8Panel : public Panel {
   void draw(M5Canvas& c) override {
     Theme::applyFont(c);
     c.setTextSize(Theme::TXT_BODY);
-    const int w = Theme::screenW();
-    const int h = Theme::screenH();
+    // Il canvas e' gia' solo l'area del pannello (sidebar/barra di stato
+    // tolte dal chiamante, vedi FT8Tab5.ino): MAI Theme::screenW()/screenH()
+    // qui dentro. panelW_/panelH_ sono cache per onTouch(), che non riceve
+    // un canvas e deve usare le stesse dimensioni viste dall'ultimo draw().
+    const int w = c.width();
+    const int h = c.height();
+    panelW_ = w;
+    panelH_ = h;
 
     c.fillSprite(Theme::COL_BG);
 
@@ -103,7 +122,7 @@ class FT8Panel : public Panel {
       c.setTextColor(Theme::COL_ERR);
       c.setCursor(10, 6 + headerH / 2);
       c.print("TX in corso...");
-    } else if (radio_ != nullptr && cfg_ != nullptr && cfg_->radioType != 0) {
+    } else if (cfg_.radioType != 0) {
       // QMX/RedCorner: nessun RX reale, vedi commento in onEnter()
       c.setTextColor(Theme::COL_WARN);
       c.setCursor(10, 6 + headerH / 2);
@@ -196,8 +215,8 @@ class FT8Panel : public Panel {
   // (Theme::TOUCH_MIN, vedi theme.h).
   static const int footerH_ = Theme::TOUCH_MIN + 16;
 
-  RadioLink* radio_;
-  const OlrConfig* cfg_;
+  OlrConfig &cfg_;
+  RadioLink **radioPtr_;  // puntatore ALLA variabile g_activeRadio del .ino: la radio puo' cambiare a runtime (Settaggi)
   char myCall_[16];
   char myGrid_[8];
   int selected_;
@@ -208,9 +227,20 @@ class FT8Panel : public Panel {
   int rowsShown_ = 0;
   int rowsFirst_ = 0;
   int footerY_ = 0;
+  int panelW_ = 0;  // dimensioni dell'ultimo canvas ricevuto da draw() - onTouch()
+  int panelH_ = 0;  // non riceve un canvas, quindi non puo' leggerle da solo
+
+  void refreshIdentity() {
+    const char* callsignCStr = (cfg_.callsign.length() > 0) ? cfg_.callsign.c_str() : "NOCALL";
+    strncpy(myCall_, callsignCStr, sizeof(myCall_) - 1);
+    myCall_[sizeof(myCall_) - 1] = '\0';
+    const char* locatorCStr = (cfg_.locator.length() > 0) ? cfg_.locator.c_str() : "JN00";
+    strncpy(myGrid_, locatorCStr, sizeof(myGrid_) - 1);
+    myGrid_[sizeof(myGrid_) - 1] = '\0';
+  }
 
   void drawButton(M5Canvas& c, int idx, const char* label) {
-    int w = Theme::screenW() / 4;
+    int w = panelW_ / 4;
     int x = idx * w;
     c.fillRect(x + 4, footerY_ + 4, w - 8, footerH_ - 8, Theme::COL_PANEL2);
     c.drawRect(x + 4, footerY_ + 4, w - 8, footerH_ - 8, Theme::COL_ACCENT);
@@ -220,7 +250,8 @@ class FT8Panel : public Panel {
   }
 
   int hitTestButton(int x) {
-    int w = Theme::screenW() / 4;
+    int w = panelW_ / 4;
+    if (w <= 0) return -1;
     int idx = x / w;
     if (idx < 0 || idx > 3) return -1;
     return idx;
