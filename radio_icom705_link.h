@@ -158,7 +158,13 @@ public:
     if (nowConn && !wasConnected_) {
       wasConnected_ = true;
       icomsnap::onConnected(*this);
-      requestMode();   // v2.1x: modo attuale subito alla connessione, non solo al primo cambio manuale
+      requestMode();      // v2.1x: modo attuale subito alla connessione, non solo al primo cambio manuale
+      requestFrequency();  // 02/12/2026: FT8Tab5, idem per la frequenza - prima non veniva mai chiesta
+                            // esplicitamente alla connessione (solo requestMode() lo era): freqHz_
+                            // restava 0/non aggiornata finche' non arrivava un broadcast Transceive
+                            // (es. un cambio manuale sulla radio) o un comando setFrequencyHz() nostro
+                            // con relativo eco. Segnalato dall'utente: "deve esserci la lettura della
+                            // frequenza e modo da radio" una volta collegata.
     } else if (!nowConn) {
       wasConnected_ = false;
       modeName_ = "";  // v2.1x: radio sparita -> il Log torna al selettore manuale (modeName() vuoto)
@@ -239,6 +245,13 @@ public:
     };
     return icom705::sendCiv(frame, sizeof(frame));
   }
+
+  // 02/12/2026: wrapper sull'interfaccia comune RadioLink (vedi radio_link.h)
+  // per il selettore di frequenza del pannello FT8 - stesso comando CI-V di
+  // setDataModeOn() sopra, nome diverso solo perche' quello e' chiamato
+  // internamente prima di ogni PTT e questo da fuori (FT8Panel), via
+  // puntatore RadioLink* generico.
+  bool setDataModeUsb() override { return setDataModeOn(); }
 
   // FT8Tab5 (01/12/2026): PTT remoto via CI-V, comando 0x1C sotto-comando
   // 0x00 ("Transceiver status"), dato 0x00=RX/0x01=TX - stesso comando che

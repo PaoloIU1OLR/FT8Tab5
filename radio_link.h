@@ -105,4 +105,12 @@ public:
   virtual int  usbAudioTxPush(const int16_t* /*pcm*/, int /*n*/) { return 0; }
   virtual int  usbAudioTxQueued() const { return 0; }
   virtual void usbAudioTxStop() {}
+
+  // FT8Tab5 (02/12/2026): richiesto dal selettore di frequenza del pannello
+  // FT8 - quando si sceglie una frequenza (standard o libera) la radio deve
+  // passare in modo dati USB-D, non solo cambiare frequenza (altrimenti su
+  // alcune radio/bande il TX uscirebbe in fonia invece che nel modo dati
+  // atteso da FT8). Default: non supportato (QmxLink non lo implementa -
+  // niente modo dati da impostare via CAT per quella radio, vedi qmx.h).
+  virtual bool setDataModeUsb() { return false; }
 };

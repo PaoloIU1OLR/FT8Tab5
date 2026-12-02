@@ -72,6 +72,31 @@
 #include "ft8_engine.h"
 #include "ft8_audio_source.h"
 #include "config.h"
+#include "text_input.h"  // 02/12/2026: selettore frequenza "libera", vedi startFreqEdit()
+
+// 02/12/2026: elenco frequenze standard FT8 (dial USB, come in WSJT-X),
+// su richiesta esplicita dell'utente ("elenco a cascata delle frequenze
+// standard ft8 + una libera"). Valori piu' diffusi a livello mondiale -
+// *** DA VERIFICARE ***: alcune bande hanno varianti regionali (es. 60m
+// non e' disponibile ovunque, 6m puo' differire IARU Regione 1/2/3) - qui
+// si riusano gli stessi valori di default di WSJT-X, modificabili comunque
+// con la voce "Libera" sotto.
+struct Ft8Band { const char *label; double hz; };
+static const Ft8Band kFt8Bands[] = {
+  {"160m", 1840000.0},
+  {"80m",  3573000.0},
+  {"60m",  5357000.0},
+  {"40m",  7074000.0},
+  {"30m",  10136000.0},
+  {"20m",  14074000.0},
+  {"17m",  18100000.0},
+  {"15m",  21074000.0},
+  {"12m",  24915000.0},
+  {"10m",  28074000.0},
+  {"6m",   50313000.0},
+  {"2m",   144174000.0},
+};
+static const int kFt8BandCount = sizeof(kFt8Bands) / sizeof(kFt8Bands[0]);
 
 class FT8Panel : public Panel {
  public:
@@ -107,6 +132,12 @@ class FT8Panel : public Panel {
     ft8audio::stop();
     ft8eng::shutdown();
     ready_ = false;
+    // 02/12/2026: se si cambia pannello (es. Settaggi) mentre si stava
+    // digitando una frequenza "libera", la tastiera non deve restare
+    // agganciata in modalita' testo (stesso problema che avrebbe
+    // panel_settings.h se non chiudesse l'editing all'uscita).
+    if (editingFreq_) cancelFreqEdit();
+    showFreqMenu_ = false;
   }
 
   // Da chiamare ad ogni giro di loop() mentre il pannello e' attivo (non solo
@@ -193,6 +224,28 @@ class FT8Panel : public Panel {
     }
     y = rxPill_.y + rxPill_.h + 10;  // 02/12/2026: rxPill_.h ora e' Theme::TOUCH_MIN (vedi layoutToggles()), non piu' 32 fisso
 
+    // --- riga frequenza/modo radio (nuova, 02/12/2026) -------------------
+    // Mostra quanto letto dalla radio (RadioLink::frequencyHz()/modeName(),
+    // vedi radio_icom705_link.h) ed e' anche il tasto che apre il menu a
+    // tendina per cambiarla (bande standard FT8 + voce "Libera").
+    {
+      layoutFreqRow(y);
+      RadioLink *r = *radioPtr_;
+      double fHz = (r != nullptr) ? r->frequencyHz() : 0.0;
+      String modeS = (r != nullptr) ? r->modeName() : String("");
+      char lbl[56];
+      if (fHz > 1000.0) {
+        long hzInt = (long) (fHz + 0.5);
+        snprintf(lbl, sizeof(lbl), "%ld.%03ld.%03ld Hz  %s  %s", hzInt / 1000000,
+                 (hzInt / 1000) % 1000, hzInt % 1000,
+                 modeS.length() ? modeS.c_str() : "?", showFreqMenu_ ? "^" : "v");
+      } else {
+        snprintf(lbl, sizeof(lbl), "Frequenza non letta  %s", showFreqMenu_ ? "^" : "v");
+      }
+      UI::pill(c, freqPill_.x, freqPill_.y, lbl, UI::Pill::NEUTRAL);
+      y = freqPill_.y + freqPill_.h + 10;
+    }
+
     // --- riga di stato QSO (ruolo/corrispondente/tentativi/log) ----------
     {
       c.setTextSize(Theme::TXT_SMALL);
@@ -260,10 +313,65 @@ class FT8Panel : public Panel {
     UI::button(c, btn_[2], "RR73", UI::Btn::SECONDARY);
     UI::button(c, btn_[3], "73", UI::Btn::SECONDARY);
 
+    // --- menu a tendina frequenza (nuovo, 02/12/2026) - disegnato per
+    //     ultimo, sopra a tutto il resto, come un popup --------------------
+    if (showFreqMenu_) {
+      RadioLink *r = *radioPtr_;
+      double fHz = (r != nullptr) ? r->frequencyHz() : 0.0;
+      UI::Rect menuRect = freqMenuCardRect();
+      UI::card(c, menuRect, "Frequenza FT8");
+      for (int i = 0; i < kFt8BandCount; ++i) {
+        char lbl[24];
+        snprintf(lbl, sizeof(lbl), "%s  %.3f", kFt8Bands[i].label, kFt8Bands[i].hz / 1e6);
+        double d = fHz - kFt8Bands[i].hz;
+        bool cur = (d > -50.0 && d < 50.0);  // evidenzia la banda attualmente impostata
+        UI::button(c, freqMenuRow_[i], lbl, cur ? UI::Btn::PRIMARY : UI::Btn::SECONDARY);
+      }
+      char liberaLbl[40];
+      if (editingFreq_) snprintf(liberaLbl, sizeof(liberaLbl), "%s_ MHz (Invio per confermare)", freqBuf_.c_str());
+      else snprintf(liberaLbl, sizeof(liberaLbl), "Libera (tastiera)...");
+      UI::button(c, freqMenuRow_[kFt8BandCount], liberaLbl, editingFreq_ ? UI::Btn::PRIMARY : UI::Btn::SECONDARY);
+    }
+
     dirty_ = false;
   }
 
   void onTouch(int x, int y) override {
+    // Riga/menu frequenza (vedi layoutFreqRow(), chiamata da draw() con la
+    // stessa topY salvata in freqRowY_) - priorita' su tutto il resto
+    // quando il menu e' aperto, perche' e' disegnato sopra (vedi draw()):
+    // un tocco "sotto" di lui (footer, lista, toggles) non deve raggiungere
+    // quei controlli finche' il menu resta visibile.
+    layoutFreqRow(freqRowY_);
+    if (UI::hit(x, y, freqPill_)) {
+      if (showFreqMenu_ && editingFreq_) cancelFreqEdit();
+      showFreqMenu_ = !showFreqMenu_;
+      dirty_ = true;
+      return;
+    }
+    if (showFreqMenu_) {
+      for (int i = 0; i < kFt8BandCount; ++i) {
+        if (UI::hit(x, y, freqMenuRow_[i])) {
+          if (editingFreq_) cancelFreqEdit();
+          applyFrequency(kFt8Bands[i].hz);
+          showFreqMenu_ = false;
+          return;
+        }
+      }
+      if (UI::hit(x, y, freqMenuRow_[kFt8BandCount])) {
+        if (!editingFreq_) startFreqEdit();
+        return;
+      }
+      if (!UI::hit(x, y, freqMenuCardRect())) {
+        // Tocco fuori dal riquadro del menu: lo chiude (ed esce dalla
+        // modifica "libera" se era in corso) senza applicare nulla.
+        if (editingFreq_) cancelFreqEdit();
+        showFreqMenu_ = false;
+        dirty_ = true;
+      }
+      return;  // qualsiasi tocco mentre il menu e' aperto si ferma qui
+    }
+
     if (y >= footerY_) {
       layoutButtons();  // onTouch non riceve un canvas: ricalcola gli stessi Rect di draw()
       for (int i = 0; i < 4; ++i) {
@@ -328,9 +436,28 @@ class FT8Panel : public Panel {
   }
 
   void onKey(const KeyEvent& ev) override {
-    // *** DA VERIFICARE ***: mapping tastiera A164 non testato; per ora solo
-    // un paio di scorciatoie ovvie (C = CQ, invio = conferma selezione).
-    (void) ev;
+    // 02/12/2026: usata finora SOLO per la frequenza "libera" (vedi
+    // startFreqEdit()/commitFreqEdit(), stesso schema tastiera di
+    // panel_settings.h::onKey()) - fuori da quella modalita' resta un no-op,
+    // come prima.
+    // *** DA VERIFICARE ***: mapping tastiera A164 non testato su hardware.
+    if (!editingFreq_) return;
+    switch (ev.action) {
+      case KeyAction::Enter: commitFreqEdit(); break;
+      case KeyAction::Esc: cancelFreqEdit(); break;
+      case KeyAction::Backspace:
+        if (freqBuf_.length() > 0) freqBuf_.remove(freqBuf_.length() - 1);
+        break;
+      case KeyAction::Char:
+        // Solo cifre e UN punto decimale: freqBuf_ e' sempre in MHz (vedi
+        // startFreqEdit()/commitFreqEdit()), niente altro ha senso qui.
+        if ((ev.ch >= '0' && ev.ch <= '9') ||
+            (ev.ch == '.' && freqBuf_.indexOf('.') < 0)) {
+          freqBuf_ += ev.ch;
+        }
+        break;
+      default: break;
+    }
   }
 
   // 02/12/2026: rimosso il needsRedraw() override che stava qui (vedi
@@ -365,6 +492,101 @@ class FT8Panel : public Panel {
   int panelW_ = 0;  // dimensioni dell'ultimo canvas ricevuto da draw() - onTouch()
   int panelH_ = 0;  // non riceve un canvas, quindi non puo' leggerle da solo
   int togglesY_ = 0;  // y della riga RX/TX/modalita' nell'ultimo draw() - onTouch() la riusa (vedi layoutToggles())
+
+  // 02/12/2026: selettore frequenza/modo radio, su richiesta esplicita
+  // dell'utente ("lettura della frequenza e modo da radio... possibilita'
+  // di impostare la frequenza, elenco a cascata delle frequenze standard
+  // ft8 + una libera... quando faccio rx la radio deve impostarsi su quella
+  // frequenza andando in modo usb-d"). freqPill_ mostra frequenza/modo
+  // attuali (letti da RadioLink::frequencyHz()/modeName()) ed e' il tasto
+  // che apre/chiude il menu a tendina; freqMenuRow_[0..kFt8BandCount-1] sono
+  // le bande standard, freqMenuRow_[kFt8BandCount] e' la voce "Libera".
+  bool showFreqMenu_ = false;
+  bool editingFreq_ = false;
+  String freqBuf_;
+  UI::Rect freqPill_;
+  UI::Rect freqMenuRow_[kFt8BandCount + 1];
+  int freqRowY_ = 0;  // y della riga frequenza nell'ultimo draw() - onTouch() la riusa (vedi layoutFreqRow())
+
+  // Calcola freqPill_ (riga sotto i toggle RX/TX/modalita') e, se il menu e'
+  // aperto, anche i Rect delle sue righe - stesso schema di layoutToggles()
+  // (chiamata sia da draw() che da onTouch(), cosi' i due restano d'accordo).
+  void layoutFreqRow(int topY) {
+    freqRowY_ = topY;
+    const int M = 16;
+    freqPill_ = {M, topY, 440, Theme::TOUCH_MIN};
+
+    const int gap = 10;
+    const int cols = 4;
+    const int cellW = 150, cellH = Theme::TOUCH_MIN;
+    // kCardTitleH: deve combaciare ESATTAMENTE con lo spazio che UI::card()
+    // (ui_widgets.h) riserva al titolo prima di restituire la y del
+    // contenuto (14 px di margine + 36 px di riga titolo = 50) - altrimenti
+    // la prima riga di bottoni finirebbe disegnata sopra il titolo della
+    // card invece che sotto.
+    const int kCardTitleH = 14 + 36;
+    UI::Rect cardRect = freqMenuCardRect();
+    int menuX = cardRect.x + 8;
+    int menuY = cardRect.y + kCardTitleH;
+    int rows = (kFt8BandCount + cols - 1) / cols;
+    for (int i = 0; i < kFt8BandCount; ++i) {
+      int col = i % cols, row = i / cols;
+      freqMenuRow_[i] = {menuX + col * (cellW + gap), menuY + row * (cellH + gap), cellW, cellH};
+    }
+    int liberaW = cols * cellW + (cols - 1) * gap;
+    freqMenuRow_[kFt8BandCount] = {menuX, menuY + rows * (cellH + gap), liberaW, cellH};
+  }
+
+  // Area complessiva della card del menu (per il tocco "fuori" che lo chiude
+  // e per UI::card() in draw()) - dipende SOLO da freqPill_ (non dai Rect
+  // delle righe, calcolati sopra a partire da questa, per evitare un
+  // riferimento circolare fra le due funzioni).
+  UI::Rect freqMenuCardRect() const {
+    const int gap = 10, cols = 4;
+    const int cellW = 150, cellH = Theme::TOUCH_MIN;
+    const int kCardTitleH = 14 + 36;
+    int rows = (kFt8BandCount + cols - 1) / cols;
+    int w = cols * cellW + (cols - 1) * gap + 16;
+    int h = kCardTitleH + rows * (cellH + gap) + cellH + 16;
+    return {freqPill_.x, freqPill_.y + freqPill_.h + 8, w, h};
+  }
+
+  // Applica una frequenza scelta (banda standard o libera): imposta la
+  // frequenza sulla radio e la fa passare in modo dati USB-D (vedi
+  // RadioLink::setDataModeUsb(), radio_link.h) - l'utente ha chiesto
+  // esplicitamente che succeda insieme, non solo il cambio frequenza.
+  void applyFrequency(double hz) {
+    RadioLink *r = *radioPtr_;
+    if (r == nullptr) return;
+    r->setFrequencyHz(hz);
+    r->setDataModeUsb();
+    dirty_ = true;
+  }
+
+  // Avvia la modifica della frequenza "libera" (voce in fondo al menu):
+  // riusa lo stesso schema tastiera di panel_settings.h (startEdit()/
+  // TextInput::setTextEntryMode()) - numerico, in MHz con fino a 3 decimali
+  // (es. "14.0745"), piu' leggibile in MHz che in Hz su un campo cosi' corto.
+  void startFreqEdit() {
+    editingFreq_ = true;
+    RadioLink *r = *radioPtr_;
+    double fHz = (r != nullptr) ? r->frequencyHz() : 0.0;
+    freqBuf_ = (fHz > 1000.0) ? String(fHz / 1000000.0, 4) : String("");
+    TextInput::setTextEntryMode(true);
+  }
+
+  void commitFreqEdit() {
+    editingFreq_ = false;
+    TextInput::setTextEntryMode(false);
+    double mhz = freqBuf_.toFloat();
+    if (mhz > 0.1) applyFrequency(mhz * 1000000.0);  // scartata se non numerica/troppo piccola (toFloat() -> 0)
+    showFreqMenu_ = false;
+  }
+
+  void cancelFreqEdit() {
+    editingFreq_ = false;
+    TextInput::setTextEntryMode(false);
+  }
 
   // Calcola i Rect della riga "RX / TX / modalita'" (stesso schema di
   // layoutButtons(): chiamata sia da draw() che da onTouch(), cosi' i due
