@@ -502,7 +502,11 @@ static bool send(const char* text) {
     return false;  // radio non supporta/non accetta il PTT via CAT
   }
 
-  if (!ft8tx::play()) {
+  // FT8Tab5 (02/12/2026): due percorsi per l'audio, scelti qui in base a
+  // come questa radio e' collegata - vedi usesNetworkAudioTx() in
+  // radio_link.h/radio_icom705_link.h e la nota in testa a ft8_tx_audio.h.
+  bool started = s_radio->usesNetworkAudioTx() ? ft8tx::playIcomNetwork() : ft8tx::play();
+  if (!started) {
     s_radio->setPtt(false);  // rollback: non lasciare il PTT alzato a vuoto
     return false;
   }

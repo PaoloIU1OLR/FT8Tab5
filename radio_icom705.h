@@ -524,6 +524,86 @@ static void handleAudioRx(const uint8_t* r, int n) {
 }
 
 // ---------------------------------------------------------------------------
+// FT8Tab5 (02/12/2026): invio PCM verso la radio via rete (direzione TX,
+// simmetrica a handleAudioRx() sopra) - serve per trasmettere FT8 quando il
+// 705 e' collegato in WiFi (modo AP o Rete), senza bisogno di un cavo audio
+// esterno (vedi ft8_tx_audio.h per chi la chiama).
+//
+// Formato pacchetto, stessa intestazione a 24 byte gia' vista sopra in
+// ricezione, con i campi [16:24] usati solo in uscita (in ricezione non
+// servivano) - NON indovinato: documentato dal protocollo del progetto
+// open-source wfview (packettypes.h, struct audio_packet, AUDIO_SIZE=0x18)
+// e confermato indipendentemente nel sorgente di hamrec/cp705
+// (ic705_netctrl.cpp::audio_send_pcm_now, stesso protocollo WLAN Icom):
+//   [0:4]   lunghezza totale del pacchetto (LE32, qui bastano i primi 2 byte)
+//   [4:6]   tipo (LE16) - 0 per i dati audio veri (handleAudioRx() sopra
+//           scarta solo il tipo 1, quindi 0 e' la scelta giusta)
+//   [6:8]   seq "esterno" (LE16) - stessa convenzione di sendTracked(),
+//           usata da tutte le altre sessioni di questo file
+//   [8:12]  lsid (BE32) - s_aud.lsid
+//   [12:16] rsid (BE32) - s_aud.rsid
+//   [16:18] ident (LE16) - 0x0080 nel caso normale, 0x9781 se il payload e'
+//           esattamente 0xa0 byte (caso speciale di wfview - mai atteso dai
+//           nostri blocchi GFSK, riportato solo per fedelta' al protocollo)
+//   [18:20] sequenza audio "interna" (BE16), contatore separato dal seq
+//           esterno sopra, dedicato solo al flusso audio
+//   [20:22] non usato (zero)
+//   [22:24] lunghezza payload (BE16)
+//   [24:]   campioni PCM16 little-endian, mono, 48 kHz (stesso formato gia'
+//           usato in ricezione da handleAudioRx())
+//
+// *** DA VERIFICARE SU HARDWARE REALE *** (nessun 705 disponibile qui):
+//  - il formato dei byte [16:24] non e' mai stato provato in uscita da
+//    questo progetto, solo riportato da due fonti indipendenti concordanti;
+//  - il RITMO di invio: qui e' chiamata da ft8_tx_audio.h a cadenza del
+//    loop() principale (~20ms), non da un task dedicato scandito esattamente
+//    a 48kHz come fa cp705 apposta per evitare "pompaggio" della portante -
+//    FT8 dovrebbe tollerare qualche ms di irregolarita' (simboli da 160ms,
+//    molto piu' permissivi di un tono CW continuo), ma va ascoltato il
+//    segnale trasmesso per esserne sicuri.
+// ---------------------------------------------------------------------------
+static uint16_t s_audioTxSeq = 0;
+
+static bool audioTxReady() { return g_audReady && s_aud.sock >= 0; }
+
+static bool sendAudioPcm(const int16_t* pcm, int nSamples) {
+    if (!audioTxReady() || nSamples <= 0) return false;
+    const int kMaxSamplesPerPkt = 240;  // 480 byte payload: prudente sotto il
+                                        // limite di 1024 byte usato da cp705/wfview
+    int sent = 0;
+    while (sent < nSamples) {
+        int n = nSamples - sent;
+        if (n > kMaxSamplesPerPkt) n = kMaxSamplesPerPkt;
+        int payloadLen = n * 2;
+        uint16_t total = (uint16_t) (24 + payloadLen);
+        uint8_t d[24 + kMaxSamplesPerPkt * 2];
+        memset(d, 0, 24);
+        d[0] = (uint8_t) (total & 0xFF);
+        d[1] = (uint8_t) ((total >> 8) & 0xFF);
+        putBE32(d + 8, s_aud.lsid);
+        putBE32(d + 12, s_aud.rsid);
+        uint16_t ident = (payloadLen == 0xa0) ? 0x9781 : 0x0080;
+        d[16] = (uint8_t) (ident & 0xFF);
+        d[17] = (uint8_t) ((ident >> 8) & 0xFF);
+        d[18] = (uint8_t) (s_audioTxSeq >> 8);      // BE, campo separato dal seq esterno
+        d[19] = (uint8_t) (s_audioTxSeq & 0xFF);
+        s_audioTxSeq++;
+        d[22] = (uint8_t) (payloadLen >> 8);        // BE
+        d[23] = (uint8_t) (payloadLen & 0xFF);
+        for (int i = 0; i < n; i++) {                // PCM16 little-endian (stesso verso di handleAudioRx,
+                                                      // costruito byte a byte invece di un cast sulla
+                                                      // memoria - indipendente dall'endianness dell'host)
+            int16_t v = pcm[sent + i];
+            d[24 + 2 * i]     = (uint8_t) (v & 0xFF);
+            d[24 + 2 * i + 1] = (uint8_t) ((v >> 8) & 0xFF);
+        }
+        sendTracked(s_aud, d, total);  // assegna anche il seq "esterno" in d[6:8], stessa convenzione delle altre sessioni
+        sent += n;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 //  SCOPE / WATERFALL (comandi CI-V 27 xx) - novita' v1.06
 //
 //  Fonte: CI-V Reference Guide ufficiale dell'IC-705 (Icom Inc.) - stessa

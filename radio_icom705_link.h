@@ -183,6 +183,15 @@ public:
   // dove vive l'oggetto radioLink (es. OLR_Suite_Tab5.ino): vedi nota in
   // wifi_mgr.h sul perche' WifiMgr non puo' controllarlo da solo.
   bool usesOwnWifiNetwork() const override { return icom705::wifiActive() && icom705::mode() == icom705::MODE_AP; }
+
+  // FT8Tab5 (02/12/2026): audio TX via rete per qualunque modo WiFi (AP o
+  // Rete, non solo AP come usesOwnWifiNetwork() sopra - li' il distinguo
+  // serve a WifiMgr per sapere se puo' toccare il WiFi, qui serve solo
+  // sapere se la sessione audio di rete del 705 c'e' o no, e c'e' in
+  // entrambi i modi WiFi). In MODE_USB resta false: quella modalita' oggi fa
+  // solo CI-V (vedi radio_icom705.h), l'audio USB per il 705 non e'
+  // implementato - vedi ft8_tx_audio.h.
+  bool usesNetworkAudioTx() const override { return icom705::mode() != icom705::MODE_USB; }
   bool recentActivity() const override { return icom705::recentActivity(); }
   double frequencyHz() const override { return freqHz_; }
   String modeName() const override { return modeName_; }   // v2.1x

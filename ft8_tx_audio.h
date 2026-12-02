@@ -1,16 +1,42 @@
 // ft8_tx_audio.h - FT8Tab5: sintesi del tono FT8 (GFSK a 8 toni) a partire
-// dai simboli prodotti da ft8_encode() (ft8_lib), e riproduzione tramite
-// l'altoparlante/uscita cuffia del Tab5 (M5Unified, M5.Speaker.playRaw).
+// dai simboli prodotti da ft8_encode() (ft8_lib), e consegna alla radio per
+// due vie alternative (vedi "Come arriva l'audio alla radio" sotto).
 //
 // *** Come arriva l'audio alla radio ***
-// Qui si genera solo il segnale audio (lo stesso tono che WSJT-X manderebbe
-// alla scheda audio di un PC); portarlo alla radio e' compito del cablaggio
-// esterno, non del firmware: uscita cuffia/linea del Tab5 (jack 3.5mm,
-// codec ES8388 di bordo) -> ingresso microfono/dati della radio (SP/MIC sul
-// 705, Mic/PTT sulla QMX) con un cavo audio TRS/TRRS adatto. Il PTT invece
-// passa da CAT (RadioLink::setPtt(), non da VOX - vedi radio_icom705_link.h/
-// radio_qmx_link.h) cosi' non serve che il livello audio sia tarato per far
-// scattare un VOX.
+// Prima stesura (01/12/2026): un solo percorso, l'uscita cuffia/linea del
+// Tab5 (M5.Speaker.playRaw) con un cavo audio TRS/TRRS verso l'ingresso
+// microfono/dati della radio (SP/MIC sul 705, Mic/PTT sulla QMX) - il PTT
+// passa comunque da CAT (RadioLink::setPtt(), non VOX), quindi il livello
+// audio non deve far scattare nulla.
+//
+// 02/12/2026: aggiunto un secondo percorso, su richiesta esplicita
+// dell'utente ("entrambi i metodi in base alla connessione: se connesso via
+// USB tutto via USB, se connesso via WiFi AP gestito tramite WiFi") - per il
+// 705 collegato in WiFi (AP o Rete), l'audio TX viene inviato via rete alla
+// radio con icom705::sendAudioPcm() (radio_icom705.h), SENZA bisogno di
+// nessun cavo audio - simmetrico a come arriva gia' l'audio RX (vedi
+// ft8_audio_source.h). playIcomNetwork()/serviceNetwork() sotto implementano
+// questo percorso; play() (M5.Speaker) resta per il caso via cavo (QMX, o
+// 705 scelto via cavo invece che WiFi). Il chiamante (ft8_engine.h::send())
+// decide quale dei due usare in base a icom705::mode().
+//
+// *** Audio TX della QMX via USB non ancora implementato ***
+// La QMX ha una vera scheda audio USB bidirezionale (confermato dalla
+// documentazione ufficiale QRP Labs: "48ksps 24-bit stereo" - e' cosi' che
+// WSJT-X su PC le manda l'audio FT8), ma qmx.h in questo progetto apre oggi
+// SOLO l'endpoint isocrono IN (per il pannello Spettro QMX, mai l'uscita):
+// serve un endpoint isocrono OUT nuovo, con la sua stessa interfaccia/
+// alt-setting UAC da scoprire sul dispositivo vero (vedi i tanti *** DA
+// VERIFICARE *** gia' in qmx.h sull'endpoint IN, scoperto per tentativi).
+// Non essendoci hardware qui per scoprire quell'alt-setting senza rischiare
+// di scrivere codice USB isocrono sbagliato (e magari disturbare l'IN che
+// invece gia' funziona), questa parte resta da fare come prossimo passo
+// dedicato, non improvvisata qui alla cieca - stesso approccio gia' usato
+// per il resto del progetto (vedi nota "QMX: audio FT8 (TODO)" in
+// ft8_audio_source.h). Lo stesso vale per il 705 collegato via USB (oggi
+// quella modalita' fa solo CI-V, niente audio): finche' non e' pronta,
+// scegliere il 705 in WiFi (AP o Rete) per la TX via rete, oppure il cavo
+// audio con qualunque radio per play().
 //
 // synth_gfsk() qui sotto e' PORTATA (non riscritta) da demo/gen_ft8.c del
 // repository kgoba/ft8_lib (MIT, Karlis Goba) - e' il generatore di
@@ -19,23 +45,32 @@
 // portarla qui sotto la stessa licenza MIT (vedi LICENSE-ft8_lib.txt).
 //
 // *** DA VERIFICARE sul Tab5 vero ***
-//  - M5.Speaker.playRaw() a 12000 Hz: frequenza insolita, non tra le piu'
-//    comuni (44100/48000/16000) - se il codec ES8388 non la riproduce pulita,
-//    generare invece a 16000 Hz (basta cambiare FT8TX_SAMPLE_RATE qui sotto:
-//    synth_gfsk() accetta qualunque signal_rate) e verificare che il livello
-//    in uscita sia adatto all'ingresso microfono della radio (serve quasi
-//    certamente attenuare: l'uscita cuffia di un Tab5 e' pensata per cuffie,
-//    non per un ingresso mic a bassa impedenza - un partitore resistivo
-//    esterno e' probabilmente necessario, non e' un problema di firmware).
+//  - FT8TX_SAMPLE_RATE e' stata portata da 12000 a 48000 Hz (02/12/2026):
+//    oltre a essere la frequenza che la sessione audio di rete del 705 si
+//    aspetta (vedi radio_icom705.h), 48000 e' anche una delle frequenze piu'
+//    comuni per i codec audio (a differenza dei 12000 "insoliti" di prima),
+//    quindi dovrebbe risolvere anche il dubbio originale sulla riproduzione
+//    pulita lato M5.Speaker/ES8388 - resta comunque da ascoltare sul campo.
+//  - Il livello per M5.Speaker.playRaw() e' pensato per cuffie, non per un
+//    ingresso mic a bassa impedenza: serve quasi certamente un partitore
+//    resistivo esterno sul cavo, non e' un problema di firmware.
 //  - Il volume (M5.Speaker.setVolume()) non e' impostato qui: come notato in
 //    panels/panel_cw.h di OLR Suite Tab5, "MAI M5.Speaker.setVolume() -
 //    suonava al volume di default" - va deciso quando si sente il risultato
 //    reale, probabilmente diverso dal volume comodo per l'orecchio umano.
+//  - Il percorso di rete (playIcomNetwork()/serviceNetwork()) non e' mai
+//    stato provato: ne' il formato dei pacchetti (vedi radio_icom705.h per
+//    le fonti), ne' il ritmo di invio (qui scandito dal loop() principale
+//    ogni ~20ms, non da un task dedicato a 48kHz esatti come fa cp705
+//    apposta per evitare artefatti sulla portante - FT8 dovrebbe tollerare
+//    meglio di un tono CW continuo questa minore regolarita', ma va
+//    verificato ascoltando il segnale trasmesso).
 #pragma once
 #include <Arduino.h>
 #include <M5Unified.h>
 #include <math.h>
 #include <esp_heap_caps.h>
+#include "radio_icom705.h"
 extern "C" {
   #include "src/ft8/constants.h"
   #include "src/ft8/encode.h"
@@ -43,7 +78,7 @@ extern "C" {
 
 namespace ft8tx {
 
-static const int FT8TX_SAMPLE_RATE = 12000; // vedi nota sopra se va cambiata
+static const int FT8TX_SAMPLE_RATE = 48000; // vedi nota sopra: prima era 12000
 static const float FT8TX_SYMBOL_BT = 2.0f;  // GFSK BT per FT8 (da ft8_lib/demo/gen_ft8.c)
 static const float FT8TX_AUDIO_FREQ_HZ = 1500.0f; // tono base (centro banda utile FT8, spostabile)
 
@@ -139,17 +174,67 @@ static bool prepare(const uint8_t *tones79) {
   return true;
 }
 
-// Avvia la riproduzione (non bloccante: M5.Speaker.playRaw accoda e
-// ritorna subito - vedi isPlaying() per sapere quando e' finita). Il
-// chiamante (ft8_engine.h) deve aver gia' alzato il PTT (RadioLink::setPtt)
-// PRIMA di chiamare questa funzione, e abbassarlo solo dopo che isPlaying()
-// torna false.
+// ---------------------------------------------------------------------------
+// Due percorsi di consegna, scelti dal chiamante (ft8_engine.h::send(), in
+// base a icom705::mode()) - vedi nota in testa al file. Un solo "sink" attivo
+// alla volta: s_sink ricorda quale, cosi' isPlaying()/stop() sanno dove
+// guardare senza che il chiamante debba ripetere la scelta ad ogni verifica.
+// ---------------------------------------------------------------------------
+enum Sink { SINK_NONE = 0, SINK_SPEAKER = 1, SINK_ICOM_NET = 2 };
+static Sink s_sink = SINK_NONE;
+
+// Percorso via cavo (QMX, o 705 se scelto via cavo invece che WiFi): non
+// bloccante, M5.Speaker.playRaw accoda e ritorna subito - vedi isPlaying()
+// per sapere quando e' finita. Il chiamante deve aver gia' alzato il PTT
+// (RadioLink::setPtt) PRIMA di chiamare questa funzione, e abbassarlo solo
+// dopo che isPlaying() torna false.
 static bool play() {
   if (!s_pcm || s_pcmLen <= 0) return false;
-  return M5.Speaker.playRaw(s_pcm, (size_t) s_pcmLen, (uint32_t) FT8TX_SAMPLE_RATE, false, 1, -1, true);
+  if (!M5.Speaker.playRaw(s_pcm, (size_t) s_pcmLen, (uint32_t) FT8TX_SAMPLE_RATE, false, 1, -1, true)) return false;
+  s_sink = SINK_SPEAKER;
+  return true;
 }
 
-static bool isPlaying() { return M5.Speaker.isPlaying(); }
-static void stop() { M5.Speaker.stop(); }
+// Percorso via rete (705 in WiFi, AP o Rete): non bloccante allo stesso modo,
+// ma qui "in riproduzione" e' simulato a orologio (icom705::sendAudioPcm()
+// scrive su un socket, non "suona" nulla da solo) - serviceNetwork() va
+// richiamata spesso (ft8_engine.h::pollTx(), ogni giro di loop()) per
+// mandare i campioni al ritmo giusto, vedi nota in testa al file sul ritmo
+// di invio non ancora verificato.
+static uint32_t s_netStartMs = 0;
+static int      s_netSent = 0;
+
+static bool playIcomNetwork() {
+  if (!s_pcm || s_pcmLen <= 0) return false;
+  if (!icom705::audioTxReady()) return false;  // sessione audio non ancora pronta: niente TX a vuoto
+  s_sink = SINK_ICOM_NET;
+  s_netStartMs = millis();
+  s_netSent = 0;
+  return true;
+}
+
+static void serviceNetwork() {
+  if (s_sink != SINK_ICOM_NET) return;
+  uint32_t elapsedMs = millis() - s_netStartMs;
+  int wantSent = (int) ((uint64_t) elapsedMs * FT8TX_SAMPLE_RATE / 1000);
+  if (wantSent > s_pcmLen) wantSent = s_pcmLen;
+  int toSend = wantSent - s_netSent;
+  if (toSend <= 0) return;
+  const int kChunkCap = 960;  // ~20ms a 48kHz: un giro di loop() tipico, vedi nota in testa al file
+  if (toSend > kChunkCap) toSend = kChunkCap;
+  icom705::sendAudioPcm(s_pcm + s_netSent, toSend);
+  s_netSent += toSend;
+}
+
+static bool isPlaying() {
+  if (s_sink == SINK_SPEAKER) return M5.Speaker.isPlaying();
+  if (s_sink == SINK_ICOM_NET) { serviceNetwork(); return s_netSent < s_pcmLen; }
+  return false;
+}
+
+static void stop() {
+  if (s_sink == SINK_SPEAKER) M5.Speaker.stop();
+  s_sink = SINK_NONE;
+}
 
 } // namespace ft8tx
