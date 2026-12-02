@@ -823,7 +823,7 @@ static void autoProcessDecodedMessage(const DecodedMessage& dm) {
     // *** DA VERIFICARE, MAI PROVATO IN ARIA ***: convenzione standard FT8,
     // rispondere nella meta' OPPOSTA a quella del chiamante (altrimenti si
     // trasmetterebbe sopra chi sta ancora chiamando CQ nello stesso slot).
-    bool cqOdd = ((dm.slotEpoch / FT8_SLOT_TIME) % 2) != 0;
+    bool cqOdd = (((int64_t) floor(dm.slotEpoch / (double) FT8_SLOT_TIME)) % 2) != 0;
     oddSlotTx_ = !cqOdd;
 
     s_qso.role = ROLE_ANSWERER;
