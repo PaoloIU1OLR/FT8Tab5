@@ -234,38 +234,61 @@ static unsigned long g_lastDrawMsA = 0;
 static int g_lastPanelIdxB = -1;
 static unsigned long g_lastDrawMsB = 0;
 
-// 02/12/2026: throttle, su segnalazione esplicita dell'utente dopo il primo
-// avvio su hardware reale ("quando clicco su ft8 o impostazioni ho refresh
-// continui della schermata centrale... lo rende inusabile"). PRIMA questa
-// funzione richiamava draw() e pushSprite() ad OGNI giro di loop() (circa
-// ogni 20ms, ~50 volte al secondo), senza alcuna condizione - lastDrawMs
-// esisteva gia' come parametro ma non veniva mai confrontato con nulla.
-// Ora si ridisegna solo se e' cambiato davvero qualcosa (cambio pannello,
-// resize) O il pannello segnala needsRedraw() (vedi panel_base.h) E non e'
-// comunque passato troppo poco tempo dall'ultimo ridisegno vero - cosi' un
-// pannello come SettingsPanel, che non ha un vero stato "sporco/pulito" e
-// quindi needsRedraw() sempre true, viene comunque limitato al ritmo di
-// kPanelRedrawIntervalMs invece che ridisegnato 50 volte al secondo.
-static const unsigned long kPanelRedrawIntervalMs = 120;  // ~8 Hz, pienamente reattivo al tocco mantenendo la UI ferma quando non serve ridisegnare
+// 02/12/2026, SECONDA correzione dello stesso giorno: il primo tentativo
+// (il semplice throttle sotto, kPanelRedrawIntervalMs) NON era la causa vera
+// del "refresh continuo" - l'utente ha ricompilato e segnalato che Settaggi
+// resta illeggibile e FT8 "carica una pagina poi refresh e diventa nero".
+// La causa vera: dashboard.draw() fa canvas.fillScreen(Theme::COL_BG) ad
+// OGNI giro (cancella l'INTERO schermo, area pannello compresa) e poi
+// ridisegna sopra SOLO la sidebar - mentre il pannello scriveva la sua area
+// con un pushSprite() SEPARATO, DIRETTO sul display fisico. Le due push
+// (canvas->display e pc->display) corrono sullo stesso pezzo di schermo
+// senza nessuna sincronizzazione: ad ogni giro canvas.pushSprite(0,0) ripassa
+// sopra l'area del pannello con lo sfondo appena cancellato, cancellando
+// quello che pc.pushSprite() ci aveva appena scritto un istante prima - da
+// qui lo sfarfallio (quando succedeva ad ogni giro, ~50 volte al secondo) e,
+// con il throttle della prima correzione, il nero prolungato (il pannello si
+// ridisegna raramente, ma canvas lo cancella comunque ad ogni giro).
+//
+// Fix vero: il pannello non scrive piu' DIRETTAMENTE sul display, ma dentro
+// lo stesso `canvas` condiviso (pc.pushSprite(&canvas, x, y), composizione
+// sprite-su-sprite anziche' sprite-su-display) - cosi' c'e' UN SOLO push
+// reale verso il display per giro (canvas.pushSprite(0,0), gia' presente
+// a fine loop()), sempre coerente: sidebar, pannello e barra di stato sono
+// tutti nello stesso buffer nell'ordine giusto prima di quell'unico push.
+// La composizione va rifatta OGNI giro (vedi nota su fillScreen() piu' sotto,
+// dentro drawPanelInto()); il throttle che segue riguarda solo il ricalcolo
+// costoso di draw(), non la composizione.
+// IMPORTANTE: dashboard.draw() fa canvas.fillScreen() ad OGNI giro, quindi
+// "canvas" viene cancellato per intero ad ogni giro comunque - il throttle
+// sotto NON puo' riguardare la composizione su "canvas" (pc.pushSprite(&canvas,
+// x, y): va rifatta OGNI giro, altrimenti l'area del pannello torna vuota
+// esattamente come prima). Riguarda SOLO il ricalcolo costoso di draw() (che
+// ridisegna pc da zero) - la composizione su canvas resta leggera (un memcpy
+// della sola area del pannello) e si puo' permettere di farla ad ogni giro.
+static const unsigned long kPanelRedrawIntervalMs = 120;  // ~8 Hz, pienamente reattivo al tocco
 
 static void drawPanelInto(M5Canvas &pc, int panelIdx, int w, int h, int x, int y,
                            int &lastPanelIdx, unsigned long &lastDrawMs) {
   bool needResize = (pc.width() != w || pc.height() != h || !pc.getBuffer());
   bool panelChanged = (panelIdx != lastPanelIdx);
   bool timeIsUp = (millis() - lastDrawMs) >= kPanelRedrawIntervalMs;
-
-  if (!needResize && !panelChanged && !(timeIsUp && panels[panelIdx]->needsRedraw())) {
-    return;  // niente di nuovo da mostrare adesso: non ridisegnare, non ripubblicare lo sprite
-  }
+  bool shouldRecompute = needResize || panelChanged || (timeIsUp && panels[panelIdx]->needsRedraw());
 
   if (needResize) {
     pc.createSprite(w, h);
     Theme::applyFont(pc);
   }
-  panels[panelIdx]->draw(pc);
-  lastDrawMs = millis();
-  lastPanelIdx = panelIdx;
-  pc.pushSprite(x, y);
+  if (shouldRecompute) {
+    panels[panelIdx]->draw(pc);
+    lastDrawMs = millis();
+    lastPanelIdx = panelIdx;
+  }
+  // SEMPRE, anche se draw() non e' stato rifatto sopra: "pc" contiene
+  // comunque l'ultimo contenuto valido del pannello (appena ricalcolato, o
+  // da un giro precedente) - va ricomposto dentro "canvas" a ogni giro
+  // perche' dashboard.draw() lo ha appena cancellato (vedi nota sopra).
+  pc.pushSprite(&canvas, x, y);
 }
 
 void handleTouch() {
