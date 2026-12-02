@@ -32,12 +32,26 @@
 //     QMX), e un puntatore singolo preso una volta sola sarebbe rimasto
 //     agganciato alla radio di quando il pannello FT8 e' stato aperto la
 //     prima volta.
+//
+// 02/12/2026: terza passata, solo grafica, su richiesta esplicita dell'utente
+// ("diamogli un aspetto grafico in linea con la suite TAB5... cosi' un domani
+// da poterla inserire nella suite"). La barra in alto e la sidebar erano gia'
+// condivise (vedi sopra); mancava pero' lo stile "a card" introdotto in
+// OLR Suite Tab5 v1.37 (ui_widgets.h: UI::header/card/pill/button, usato da
+// Loop/Rotore/Satelliti/Waterfall) - prima questo pannello disegnava righe e
+// pulsanti a mano con fillRect/drawRect, uno stile piu' vecchio (quello di
+// Log/Cluster, mai aggiornati). Copiato ui_widgets.h invariato e riscritti
+// intestazione, stato e pulsanti con quei componenti, cosi' il pannello FT8
+// e' visivamente indistinguibile da un pannello "nativo" della suite invece
+// di un corpo estraneo - nessun cambiamento funzionale, stessa logica di
+// prima dietro la nuova grafica.
 // =============================================================================
 
 #pragma once
 
 #include "panel_base.h"
 #include "theme.h"
+#include "ui_widgets.h"
 #include "keyboard.h"
 #include "radio_link.h"
 #include "ft8_engine.h"
@@ -109,29 +123,32 @@ class FT8Panel : public Panel {
 
     c.fillSprite(Theme::COL_BG);
 
-    // --- intestazione -------------------------------------------------
-    const int headerH = Theme::TOUCH_MIN;  // 64 px, due righe di stato
-    c.setTextColor(Theme::COL_ACCENT);
-    c.setCursor(10, 6);
-    c.printf("FT8  %s  %s", myCall_, myGrid_);
+    // --- intestazione (stile condiviso UI::header, come Loop/Rotore) ---
+    const int M = 16;
+    char subtitle[32];
+    snprintf(subtitle, sizeof(subtitle), "%s  %s", myCall_, myGrid_);
+    int y = UI::header(c, {M, M, w - 2 * M, 0}, "FT8", subtitle);
 
-    c.setTextColor(ft8audio::isRunning() ? Theme::COL_OK : Theme::COL_TEXT_DIM);
-    Theme::drawFit(c, ft8audio::isRunning() ? "RX attivo" : "RX fermo", w - 260, 6, 250);
-
+    // --- riga di stato (pill, come il resto della suite da v1.37) -------
+    int pillX = M;
     if (ft8eng::isTransmitting()) {
-      c.setTextColor(Theme::COL_ERR);
-      c.setCursor(10, 6 + headerH / 2);
-      c.print("TX in corso...");
-    } else if (cfg_.radioType != 0) {
-      // QMX/RedCorner: nessun RX reale, vedi commento in onEnter()
-      c.setTextColor(Theme::COL_WARN);
-      c.setCursor(10, 6 + headerH / 2);
-      c.print("RX non disponibile su questa radio (solo TX) - DA VERIFICARE");
+      UI::pill(c, pillX, y, "TX in corso", UI::Pill::ERR);
+    } else {
+      UI::pill(c, pillX, y, ft8audio::isRunning() ? "RX attivo" : "RX fermo",
+               ft8audio::isRunning() ? UI::Pill::OK : UI::Pill::NEUTRAL);
+      pillX += c.textWidth(ft8audio::isRunning() ? "RX attivo" : "RX fermo") + 28 + 10;
+      if (cfg_.radioType != 0) {
+        // QMX/RedCorner: nessun RX reale, vedi commento in onEnter()
+        UI::pill(c, pillX, y, "Solo TX su questa radio - DA VERIFICARE", UI::Pill::WARN);
+      }
     }
-    c.drawFastHLine(0, headerH, w, Theme::COL_BORDER);
+    y += 32 + 14;  // altezza pill + margine prima della card sottostante
 
-    // --- lista messaggi decodificati -----------------------------------
-    const int listTop = headerH;
+    // --- lista messaggi decodificati, dentro una card come il resto della
+    //     suite (Loop/Rotore/Waterfall): bordo sottile + titolo in alto. ---
+    footerY_ = h - footerH_;
+    card_ = {M, y, w - 2 * M, footerY_ - y - M};
+    int listTop = UI::card(c, card_, "Decodifiche");
     const int rowH = Theme::TOUCH_MIN / 2;  // 32 px: compromesso fra densita'
                                              // (molti messaggi per slot, tipico
                                              // di una banda FT8 affollata) e
@@ -139,9 +156,9 @@ class FT8Panel : public Panel {
                                              // una riga (per rispondere a un
                                              // CQ) resta comunque precisa col
                                              // dito perche' ogni riga e' larga
-                                             // quanto tutto lo schermo (1280 px).
-    footerY_ = h - footerH_;
-    const int maxRows = (footerY_ - listTop) / rowH;
+                                             // quanto la card.
+    listTop_ = listTop;
+    const int maxRows = (card_.y + card_.h - listTop) / rowH;
 
     ft8eng::DecodedMessage msgs[ft8eng::kMaxKeptMessages];
     int n = ft8eng::getRecentMessages(msgs, ft8eng::kMaxKeptMessages);
@@ -150,38 +167,35 @@ class FT8Panel : public Panel {
 
     for (int i = 0; i < rowsShown_; ++i) {
       const ft8eng::DecodedMessage& m = msgs[rowsFirst_ + i];
-      int y = listTop + i * rowH;
+      int ry = listTop + i * rowH;
       bool sel = (selected_ == rowsFirst_ + i);
-      c.fillRect(0, y, w, rowH, sel ? Theme::COL_ACCENT_DIM : Theme::COL_PANEL_BG);
+      if (sel) c.fillRoundRect(card_.x + 6, ry, card_.w - 12, rowH, 6, Theme::COL_ACCENT_DIM);
       c.setTextColor(sel ? Theme::COL_ACCENT : Theme::COL_TEXT);
-      c.setCursor(10, y + rowH / 2 - 9);
       char line[64];
       snprintf(line, sizeof(line), "%4.0fHz %+3ddB  %s", m.freqHz, m.score, m.text);
-      Theme::drawFit(c, line, 10, y + rowH / 2 - 9, w - 20);
+      Theme::drawFit(c, line, card_.x + 16, ry + rowH / 2 - 9, card_.w - 32);
     }
 
-    // --- pulsanti footer -------------------------------------------------
-    c.drawFastHLine(0, footerY_, w, Theme::COL_ACCENT);
-
-    drawButton(c, 0, "CQ");
-    drawButton(c, 1, "Rapporto");
-    drawButton(c, 2, "RR73");
-    drawButton(c, 3, "73");
+    // --- pulsanti footer (UI::button, come il resto della suite) --------
+    layoutButtons();
+    UI::button(c, btn_[0], "CQ", UI::Btn::PRIMARY);
+    UI::button(c, btn_[1], "Rapporto", UI::Btn::SECONDARY);
+    UI::button(c, btn_[2], "RR73", UI::Btn::SECONDARY);
+    UI::button(c, btn_[3], "73", UI::Btn::SECONDARY);
 
     dirty_ = false;
   }
 
   void onTouch(int x, int y) override {
-    const int listTop = Theme::TOUCH_MIN;
-    const int rowH = Theme::TOUCH_MIN / 2;
-
     if (y >= footerY_) {
-      int btn = hitTestButton(x);
-      if (btn >= 0) onButton(btn);
+      layoutButtons();  // onTouch non riceve un canvas: ricalcola gli stessi Rect di draw()
+      for (int i = 0; i < 4; ++i) {
+        if (UI::hit(x, y, btn_[i])) { onButton(i); return; }
+      }
       return;
     }
 
-    int row = (y - listTop) / rowH;
+    int row = (y - listTop_) / (Theme::TOUCH_MIN / 2);
     if (row >= 0 && row < rowsShown_) {
       selected_ = rowsFirst_ + row;
       dirty_ = true;
@@ -227,6 +241,9 @@ class FT8Panel : public Panel {
   int rowsShown_ = 0;
   int rowsFirst_ = 0;
   int footerY_ = 0;
+  int listTop_ = 0;        // prima riga utile della lista, sotto il titolo della card
+  UI::Rect card_;          // area della card "Decodifiche" (UI::card(), vedi draw())
+  UI::Rect btn_[4];        // CQ / Rapporto / RR73 / 73 - calcolati da layoutButtons()
   int panelW_ = 0;  // dimensioni dell'ultimo canvas ricevuto da draw() - onTouch()
   int panelH_ = 0;  // non riceve un canvas, quindi non puo' leggerle da solo
 
@@ -239,22 +256,21 @@ class FT8Panel : public Panel {
     myGrid_[sizeof(myGrid_) - 1] = '\0';
   }
 
-  void drawButton(M5Canvas& c, int idx, const char* label) {
-    int w = panelW_ / 4;
-    int x = idx * w;
-    c.fillRect(x + 4, footerY_ + 4, w - 8, footerH_ - 8, Theme::COL_PANEL2);
-    c.drawRect(x + 4, footerY_ + 4, w - 8, footerH_ - 8, Theme::COL_ACCENT);
-    c.setTextColor(Theme::COL_TEXT);
-    c.setCursor(x + 16, footerY_ + footerH_ / 2 - 9);
-    c.print(label);
-  }
-
-  int hitTestButton(int x) {
-    int w = panelW_ / 4;
-    if (w <= 0) return -1;
-    int idx = x / w;
-    if (idx < 0 || idx > 3) return -1;
-    return idx;
+  // Calcola i 4 Rect dei pulsanti footer (stile UI::button, come il resto
+  // della suite) a partire da panelW_/footerY_: chiamata sia da draw() prima
+  // di disegnare sia da onTouch() prima del hit-test, cosi' i due restano
+  // sempre d'accordo (stesso schema di WaterfallPanel::layout() in
+  // ui_widgets.h/panel_waterfall.h).
+  void layoutButtons() {
+    const int M = 16;
+    const int gap = 8;
+    int totalW = panelW_ - 2 * M - 3 * gap;
+    int w = totalW / 4;
+    int y = footerY_ + 8;
+    int h = footerH_ - 16;
+    for (int i = 0; i < 4; ++i) {
+      btn_[i] = {M + i * (w + gap), y, w, h};
+    }
   }
 
   // Estrae il secondo campo di un messaggio FT8 standard "A B ..." come
