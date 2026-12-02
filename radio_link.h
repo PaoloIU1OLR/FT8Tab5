@@ -76,13 +76,20 @@ public:
   virtual bool setPtt(bool tx) { (void) tx; return false; }
 
   // FT8Tab5 (02/12/2026): true se l'audio TX per questa radio va mandato via
-  // rete (icom705::sendAudioPcm(), vedi ft8_tx_audio.h) invece che via cavo
-  // audio dall'uscita cuffia del Tab5 (M5.Speaker). Richiesto esplicitamente
-  // dall'utente: "se connesso via USB tutto via USB, se connesso via WiFi AP
-  // gestito tramite WiFi" - per ora solo Icom705Link in WiFi (AP o Rete) lo
-  // mette a true (vedi radio_icom705_link.h); QMX via USB e 705 via USB
-  // restano sul cavo audio finche' l'audio USB non e' implementato per loro
-  // (vedi i commenti "Audio TX della QMX via USB non ancora implementato" in
-  // ft8_tx_audio.h). Default false: nessun'altra radio lo supporta ancora.
+  // rete (icom705::sendAudioPcm(), vedi ft8_tx_audio.h). Richiesto
+  // esplicitamente dall'utente: "se connesso via USB tutto via USB, se
+  // connesso via WiFi AP gestito tramite WiFi" - per ora solo Icom705Link in
+  // WiFi (AP o Rete) lo mette a true (vedi radio_icom705_link.h). Default
+  // false: nessun'altra radio lo supporta via rete.
   virtual bool usesNetworkAudioTx() const { return false; }
+
+  // FT8Tab5 (02/12/2026): true se l'audio TX per questa radio va mandato via
+  // USB (qmx::queueAudioPcm(), vedi ft8_tx_audio.h/qmx.h blocco "Audio USB
+  // (TX)") - l'altra meta' della stessa richiesta dell'utente sopra. Oggi
+  // solo QmxLink quando trova l'interfaccia audio USB (vedi
+  // radio_qmx_link.h). Il 705 via USB resta fuori: quella modalita' espone
+  // solo CI-V, nessuna classe audio USB in questo progetto (vedi
+  // radio_icom705.h) - niente percorso digitale per ora, send() rifiuta di
+  // trasmettere (vedi ft8_engine.h). Default false.
+  virtual bool usesUsbAudioTx() const { return false; }
 };

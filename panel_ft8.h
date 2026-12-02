@@ -138,11 +138,16 @@ class FT8Panel : public Panel {
                ft8audio::isRunning() ? UI::Pill::OK : UI::Pill::NEUTRAL);
       pillX += c.textWidth(ft8audio::isRunning() ? "RX attivo" : "RX fermo") + 28 + 10;
       if (cfg_.radioType != 0) {
-        // QMX/RedCorner: ne' RX (vedi onEnter()) ne' TX (nessun percorso
-        // audio USB ancora implementato per questa radio, vedi ft8_tx_audio.h
-        // - 02/12/2026: tolto il cavo audio come ripiego, quindi oggi questa
-        // radio non puo' davvero fare FT8 con questo firmware).
-        UI::pill(c, pillX, y, "Non disponibile su questa radio - DA VERIFICARE", UI::Pill::WARN);
+        // QMX/RedCorner: mai RX (vedi onEnter()); il TX invece dipende da
+        // usesUsbAudioTx() (02/12/2026, vedi qmx.h blocco "Audio USB (TX)") -
+        // vero solo se l'interfaccia audio USB isocrona OUT e' stata trovata
+        // su QUESTO dispositivo (il RedCorner/uSDX+ potrebbe non averla).
+        RadioLink *r = *radioPtr_;
+        bool txOk = r != nullptr && r->usesUsbAudioTx();
+        UI::pill(c, pillX, y,
+                 txOk ? "Solo TX su questa radio - DA VERIFICARE"
+                      : "Non disponibile su questa radio - DA VERIFICARE",
+                 UI::Pill::WARN);
       }
     }
     y += 32 + 14;  // altezza pill + margine prima della card sottostante

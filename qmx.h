@@ -397,12 +397,132 @@ static bool usbFindIq(const usb_config_desc_t* cfg) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+//  Audio USB (TX) - FT8Tab5 (02/12/2026), su richiesta esplicita dell'utente
+//  ("l'audio...deve sfruttare la porta USB se la connessione e' USB"):
+//  endpoint isocrono OUT della stessa interfaccia Audio Streaming di
+//  usbFindIq() sopra, trovato con la STESSA logica di scansione descrittori
+//  (nessuna differenza nel protocollo USB standard tra IN e OUT) - ma con un
+//  livello di fiducia molto piu' basso: usbFindIq()/il suo endpoint IN sono
+//  verificati su hardware vero, questo endpoint OUT no. Il manuale CAT QRP
+//  Labs conferma che la QMX ha una scheda audio USB "48ksps 24-bit stereo"
+//  BIDIREZIONALE (la stessa che usa WSJT-X su PC), quindi un endpoint
+//  isocrono OUT deve esistere da qualche parte nella config - ma formato
+//  esatto sul filo (qui si assume PCM 16 bit mono, come il percorso di rete
+//  del 705), eventuale necessita' di un endpoint di feedback isocrono (non
+//  implementato sotto) e comportamento reale della QMX quando riceve questo
+//  stream restano *** DA VERIFICARE al primo collegamento vero ***. Se il
+//  risultato non torna, il modo piu' veloce per capire cosa c'e' davvero e'
+//  loggare qui il config descriptor grezzo, non indovinare altri valori.
+// ---------------------------------------------------------------------------
+static volatile bool g_audioOutAvail     = false;  // interfaccia trovata (usbFindAudioOut)
+static volatile bool g_audioOutRequested = false;  // ft8_tx_audio.h vuole trasmettere ora
+static volatile bool g_audioOutEnabled   = false;  // stream isocrono OUT davvero in volo
+
+static uint8_t  s_outIntf = 0, s_outAlt = 0, s_outEp = 0;
+static uint16_t s_outMps  = 0;
+static bool     s_outClaimed = false;
+static const int OUT_XFERS = 3, OUT_PKTS = 4;
+static usb_transfer_t *s_outXfer[OUT_XFERS] = {nullptr, nullptr, nullptr};
+
+// Ring buffer PCM 16 bit mono: un solo produttore (queueAudioPcm(), chiamata
+// da ft8_tx_audio.h fuori dal task USB) e un solo consumatore (outXferDone(),
+// dentro il task USB) - stessa disciplina "niente mutex, campi separati" di
+// g_iqMag/s_iqFill sopra. 4800 campioni = 100ms a 48kHz, margine comodo
+// rispetto alla cadenza di loop() (~20ms) che lo tiene rifornito.
+static const int OUT_RING_SAMPLES = 4800;
+static int16_t  s_outRing[OUT_RING_SAMPLES];
+static volatile int s_outRingHead = 0, s_outRingTail = 0, s_outRingCount = 0;
+
+static bool usbFindAudioOut(const usb_config_desc_t* cfg) {
+    const uint8_t* p = (const uint8_t*)cfg; int total = cfg->wTotalLength;
+    int curIntf = -1, curAlt = -1, curClass = -1;
+    uint8_t bestIntf = 0, bestAlt = 0, bestEp = 0; uint16_t bestMps = 0;
+    for (int off = 0; off + 2 <= total; off += p[off]) {
+        uint8_t len = p[off], type = p[off + 1]; if (len < 2) break;
+        if (type == 0x04 && off + 9 <= total) {
+            curIntf = p[off + 2]; curAlt = p[off + 3]; curClass = p[off + 5];
+        } else if (type == 0x05 && off + 7 <= total && curClass == 0x01 /* AUDIO */) {
+            uint8_t addr = p[off + 2], attr = p[off + 3] & 0x03;
+            uint16_t m = p[off + 4] | (p[off + 5] << 8);
+            // Differenza dall'IN sopra: qui si cerca OUT, cioe' bit 0x80 di
+            // addr A ZERO (per l'IN serve acceso).
+            if (attr == 0x01 && !(addr & 0x80) && m > bestMps) {
+                bestIntf = (uint8_t) curIntf; bestAlt = (uint8_t) curAlt; bestEp = addr; bestMps = m;
+            }
+        }
+    }
+    if (bestMps == 0) return false;
+    s_outIntf = bestIntf; s_outAlt = bestAlt; s_outEp = bestEp; s_outMps = bestMps;
+    return true;
+}
+
+static void outXferDone(usb_transfer_t *t) {
+    if (g_audioOutEnabled && t->status != USB_TRANSFER_STATUS_NO_DEVICE && t->status != USB_TRANSFER_STATUS_CANCELED) {
+        // Riempie ogni pacchetto isocrono dal ring buffer; se non c'e'
+        // abbastanza audio in coda, completa con silenzio (zeri) - lo
+        // stream isocrono OUT va tenuto vivo comunque (molti dispositivi UAC
+        // si aspettano un flusso continuo una volta scelto l'alt-setting).
+        uint8_t* d = t->data_buffer;
+        const int bytesPerSample = 2;  // 16 bit mono - *** DA VERIFICARE, vedi nota sopra ***
+        for (int k = 0; k < OUT_PKTS; k++) {
+            int wantSamples = s_outMps / bytesPerSample;
+            uint8_t* pk = d + k * s_outMps;
+            int i = 0;
+            for (; i < wantSamples && s_outRingCount > 0; i++) {
+                int16_t v = s_outRing[s_outRingTail];
+                s_outRingTail = (s_outRingTail + 1) % OUT_RING_SAMPLES;
+                s_outRingCount--;
+                pk[i * 2] = (uint8_t) (v & 0xFF);
+                pk[i * 2 + 1] = (uint8_t) ((v >> 8) & 0xFF);
+            }
+            for (; i < wantSamples; i++) { pk[i * 2] = 0; pk[i * 2 + 1] = 0; }  // silenzio di riempimento
+            t->isoc_packet_desc[k].num_bytes = s_outMps;
+        }
+        t->num_bytes = s_outMps * OUT_PKTS;
+        usb_host_transfer_submit(t);
+    }
+}
+
+static bool audioOutStart() {
+    if (!s_usbDev || !s_usbClient || !g_audioOutAvail) return false;
+    if (!s_outClaimed) {
+        if (usb_host_interface_claim(s_usbClient, s_usbDev, s_outIntf, s_outAlt) != ESP_OK) return false;
+        s_outClaimed = true;
+    }
+    s_outRingHead = s_outRingTail = s_outRingCount = 0;
+    for (int i = 0; i < OUT_XFERS; i++) {
+        if (!s_outXfer[i]) {
+            if (usb_host_transfer_alloc(s_outMps * OUT_PKTS, OUT_PKTS, &s_outXfer[i]) != ESP_OK) return false;
+        }
+        usb_transfer_t* t = s_outXfer[i];
+        t->device_handle = s_usbDev;
+        t->bEndpointAddress = s_outEp;
+        t->callback = outXferDone;
+        t->num_bytes = s_outMps * OUT_PKTS;
+        memset(t->data_buffer, 0, s_outMps * OUT_PKTS);  // primo giro: silenzio, niente spazzatura in aria
+        for (int k = 0; k < OUT_PKTS; k++) t->isoc_packet_desc[k].num_bytes = s_outMps;
+        g_audioOutEnabled = true;  // va messo a true PRIMA di submit: il callback lo controlla
+        if (usb_host_transfer_submit(t) != ESP_OK) { g_audioOutEnabled = false; return false; }
+    }
+    return true;
+}
+
+static void audioOutStop() {
+    g_audioOutEnabled = false;
+    // Interfaccia lasciata "claimed" come per l'I/Q (iqStop()) - rilasciata
+    // solo in usbCloseDevice().
+}
+
 static void usbCloseDevice() {
     if (s_usbIn) { usb_host_endpoint_halt(s_usbDev, s_usbEpIn); usb_host_endpoint_flush(s_usbDev, s_usbEpIn); usb_host_endpoint_clear(s_usbDev, s_usbEpIn); }
     for (int i = 0; i < 20; i++) usb_host_client_handle_events(s_usbClient, pdMS_TO_TICKS(5));
     if (s_iqClaimed && s_usbDev) { usb_host_interface_release(s_usbClient, s_usbDev, s_iqIntf); s_iqClaimed = false; }
     for (int i = 0; i < IQ_XFERS; i++) if (s_iqXfer[i]) { usb_host_transfer_free(s_iqXfer[i]); s_iqXfer[i] = nullptr; }
     g_iqEnabled = false; g_iqRequested = false; g_iqAvail = false;
+    if (s_outClaimed && s_usbDev) { usb_host_interface_release(s_usbClient, s_usbDev, s_outIntf); s_outClaimed = false; }
+    for (int i = 0; i < OUT_XFERS; i++) if (s_outXfer[i]) { usb_host_transfer_free(s_outXfer[i]); s_outXfer[i] = nullptr; }
+    g_audioOutEnabled = false; g_audioOutRequested = false; g_audioOutAvail = false;
     if (s_usbDev) {
         usb_host_interface_release(s_usbClient, s_usbDev, s_usbIntfData);
         usb_host_device_close(s_usbClient, s_usbDev);
@@ -495,6 +615,9 @@ static void usbTask(void*) {
                 // c'e' (es. RedCorner/uSDX+ senza UAC), il pannello Spettro QMX
                 // lo segnala e basta, nessun impatto sul CAT.
                 g_iqAvail = usbFindIq(cd);
+                // Stessa scansione, direzione OUT - vedi nota "Audio USB (TX)"
+                // sopra per il livello di fiducia (molto piu' basso dell'IN).
+                g_audioOutAvail = usbFindAudioOut(cd);
                 ok = true;
             } else usb_host_device_close(s_usbClient, h);
         }
@@ -538,6 +661,9 @@ static void usbTask(void*) {
         // g_iqRequested e mandare il comando CAT.
         if (g_iqRequested != g_iqEnabled) {
             if (g_iqRequested) iqStart(); else iqStop();
+        }
+        if (g_audioOutRequested != g_audioOutEnabled) {
+            if (g_audioOutRequested) audioOutStart(); else audioOutStop();
         }
         uint8_t m[1 + CAT_MAX];
         if (!s_usbOutBusy && xQueueReceive(g_txq, m, 0) == pdTRUE) {
@@ -622,11 +748,44 @@ static int iqData(uint8_t* out, int maxLen) {
     return n;
 }
 
+// API Audio USB TX (FT8Tab5, 02/12/2026) - vedi blocco "Audio USB (TX)" piu'
+// sopra per i limiti noti (endpoint OUT mai provato su hardware vero).
+// Usata da ft8_tx_audio.h, simmetrica a come setIqMode()/iqAvailable() sopra
+// sono usate dal pannello Spettro.
+static bool audioTxAvailable() { return g_audioOutAvail; }
+static bool audioTxActive()    { return g_audioOutEnabled; }
+
+// Accende/spegne lo streaming isocrono OUT - l'avvio/arresto vero avviene
+// dentro usbTask() (stessa disciplina "una sola translation unit possiede le
+// chiamate USB" di iqStart()/iqStop() sopra), qui si marca solo la richiesta.
+static void setAudioTx(bool on) {
+    if (!on) { s_outRingHead = s_outRingTail = s_outRingCount = 0; }
+    g_audioOutRequested = on;
+}
+
+// Accoda campioni PCM 16 bit mono nel ring buffer - non bloccante, scarta
+// l'eccesso se il ring e' pieno (non dovrebbe succedere se il chiamante
+// rispetta la cadenza di loop(), vedi ft8_tx_audio.h::serviceQmxUsb()).
+// Ritorna quanti campioni sono stati davvero accodati.
+static int queueAudioPcm(const int16_t* pcm, int nSamples) {
+    int queued = 0;
+    for (int i = 0; i < nSamples; i++) {
+        if (s_outRingCount >= OUT_RING_SAMPLES) break;
+        s_outRing[s_outRingHead] = pcm[i];
+        s_outRingHead = (s_outRingHead + 1) % OUT_RING_SAMPLES;
+        s_outRingCount++;
+        queued++;
+    }
+    return queued;
+}
+static int audioTxQueuedSamples() { return s_outRingCount; }
+
 static void start(const Config& cfg) {
     if (g_task) return;
     g_cfg = cfg; g_err = E_NONE; g_stop = false; g_rxFrames = 0;
     g_freq = 0; g_mode = 0; g_tx = false; g_radioName[0] = 0;
     g_iqRequested = false; g_iqEnabled = false; g_iqConfirmed = false; g_iqAvail = false;
+    g_audioOutRequested = false; g_audioOutEnabled = false; g_audioOutAvail = false;
     if (!g_txq) g_txq = xQueueCreate(16, 1 + CAT_MAX);
     if (!g_rxq) g_rxq = xQueueCreate(16, 1 + CAT_MAX);
     xTaskCreatePinnedToCore(usbTask, "qmxcat", 6144, nullptr, 4, &g_task, 1);

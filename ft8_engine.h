@@ -494,16 +494,17 @@ static bool send(const char* text) {
   }
 
   // FT8Tab5 (02/12/2026): niente piu' cavo audio come ripiego (richiesta
-  // esplicita dell'utente: "l'audio non deve essere mandato tramite uscita
-  // audio ma deve sfruttare... USB... oppure... UDP se in wifi") - se questa
-  // radio non ha un percorso audio DIGITALE pronto, send() fallisce subito,
-  // PRIMA di toccare il PTT: meglio un "non posso trasmettere" chiaro che
-  // accendere il TX per 12,6s senza una modulazione vera dietro (TX sprecato,
-  // e in aria solo una portante/rumore invece di FT8). Per ora solo il 705 in
-  // WiFi (AP o Rete) ha un percorso pronto (usesNetworkAudioTx(), vedi
-  // radio_icom705_link.h) - l'audio USB (QMX, 705 via USB) resta da fare,
-  // vedi ft8_tx_audio.h.
-  if (!s_radio->usesNetworkAudioTx()) {
+  // esplicita dell'utente: "entrambi i metodi in base alla connessione...
+  // se USB tutto via USB se WiFi via WiFi") - se questa radio non ha NESSUN
+  // percorso audio DIGITALE pronto, send() fallisce subito, PRIMA di toccare
+  // il PTT: meglio un "non posso trasmettere" chiaro che accendere il TX per
+  // 12,6s senza una modulazione vera dietro (TX sprecato, e in aria solo una
+  // portante/rumore invece di FT8). Oggi: 705 in WiFi -> rete (UDP), QMX con
+  // interfaccia audio USB trovata -> USB; il 705 via USB resta senza
+  // percorso (vedi radio_link.h/ft8_tx_audio.h per i dettagli).
+  bool viaNetwork = s_radio->usesNetworkAudioTx();
+  bool viaUsb     = !viaNetwork && s_radio->usesUsbAudioTx();  // una radio usa un solo percorso alla volta
+  if (!viaNetwork && !viaUsb) {
     return false;  // nessun percorso audio digitale per questa radio/modo - vedi nota sopra
   }
 
@@ -512,12 +513,13 @@ static bool send(const char* text) {
   // dell'audio. *** DA VERIFICARE ***: quanto margine serve davvero dipende
   // dalla radio (705 via CI-V, QMX via CAT seriale) e non e' misurabile
   // senza hardware; per ora nessun ritardo esplicito e' inserito fra
-  // setPtt(true) e playIcomNetwork().
+  // setPtt(true) e playIcomNetwork()/playQmxUsb().
   if (!s_radio->setPtt(true)) {
     return false;  // radio non supporta/non accetta il PTT via CAT
   }
 
-  if (!ft8tx::playIcomNetwork()) {
+  bool started = viaNetwork ? ft8tx::playIcomNetwork() : ft8tx::playQmxUsb();
+  if (!started) {
     s_radio->setPtt(false);  // rollback: non lasciare il PTT alzato a vuoto
     return false;
   }

@@ -92,6 +92,13 @@ public:
     return true;
   }
 
+  // FT8Tab5 (02/12/2026): audio TX via USB (vedi blocco "Audio USB (TX)" in
+  // qmx.h e radio_link.h::usesUsbAudioTx()) - vero solo se l'interfaccia
+  // audio USB e' stata trovata su QUESTO dispositivo (il RedCorner/uSDX+ non
+  // necessariamente ce l'ha, a differenza della QMX vera - stessa cautela
+  // gia' usata per iqAvailable() piu' sotto).
+  bool usesUsbAudioTx() const override { return qmx::audioTxAvailable(); }
+
   // Il parsing CAT avviene nel task USB dedicato (qmx.h), non serve
   // svuotare nessuna coda qui - a differenza di Icom705Link::update(),
   // che legge i frame CI-V dalla coda icom705::recvCiv(). Qui si rileva
