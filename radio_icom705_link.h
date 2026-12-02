@@ -198,6 +198,29 @@ public:
     return icom705::sendCiv(frame, sizeof(frame));
   }
 
+  // FT8Tab5 (02/12/2026): ri-asserisce il modo dati USB-D (CI-V 0x1A 0x06,
+  // p1=0x01=DATA ON, p2=fil) PRIMA di ogni PTT, senza toccare il modo base
+  // (si evita il comando 0x06 "set mode", che forzerebbe il 705 a passare
+  // per USB semplice - visibile sull'icona e, soprattutto, in USB semplice
+  // il modulatore usa il MICROFONO e ignora l'audio di rete). E' un no-op
+  // se la radio e' gia' USB-D sullo stesso filtro.
+  //
+  // Aggiunto dopo aver trovato in hamrec/cp705 (progetto analogo, stesso
+  // 705 via WiFi per FT8) un bug reale gia' risolto li': se il 705 "deriva"
+  // verso USB semplice (es. toccato a mano, o dopo un riavvio), il PTT via
+  // CI-V tiene comunque acceso il TX ma il microfono resta la sorgente audio
+  // - il nostro ponte di rete/UDP viene ignorato, l'S-meter non si muove e
+  // non esce RF. Senza hardware qui non e' mai stato riprodotto, ma la
+  // causa (stessa radio, stesso percorso dati via rete) e' identica, quindi
+  // si applica la stessa prevenzione prima di ogni singola trasmissione.
+  bool setDataModeOn(uint8_t fil = 0x01) {
+    if (!icom705::ready()) return false;
+    uint8_t frame[9] = {
+      0xFE, 0xFE, civAddr_, myAddr_, 0x1A, 0x06, 0x01, fil, 0xFD
+    };
+    return icom705::sendCiv(frame, sizeof(frame));
+  }
+
   // FT8Tab5 (01/12/2026): PTT remoto via CI-V, comando 0x1C sotto-comando
   // 0x00 ("Transceiver status"), dato 0x00=RX/0x01=TX - stesso comando che
   // userebbe WSJT-X via CAT sul 705, cosi' niente VOX e niente bisogno di
@@ -212,6 +235,7 @@ public:
   // VOX (vedi note nel manuale IC-705, SET > Connectors). ***
   bool setPtt(bool tx) override {
     if (!icom705::ready()) return false;
+    if (tx) setDataModeOn();  // vedi commento sopra: prima del TX, non dopo
     uint8_t frame[8] = {
       0xFE, 0xFE, civAddr_, myAddr_, 0x1C, 0x00,
       (uint8_t) (tx ? 0x01 : 0x00), 0xFD

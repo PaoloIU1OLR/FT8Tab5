@@ -44,6 +44,7 @@
 #include <sys/time.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 
 #include "src/ft8/decode.h"
 #include "src/ft8/encode.h"
@@ -185,6 +186,27 @@ static int s_blocksFedThisSlot = 0;
 static const int kMaxBlockSize = 4096;  // margine di sicurezza sopra 1920
 static float s_blockBuf[kMaxBlockSize];
 static int s_blockFill = 0;
+
+// ---------------------------------------------------------------------------
+// Normalizzazione di livello per blocco (AGC "povero"): tecnica confermata
+// nel codice reale di hamrec/cp705 (ft8_audio_pipeline.cpp), stesso problema
+// di fondo (audio del 705 via WiFi, livello variabile e non garantito come
+// un WAV gia' normalizzato). Porta il livello medio assoluto del blocco a
+// 0.1, con guadagno limitato a [0.1x, 10x] per non amplificare rumore puro
+// quando il blocco e' quasi silenzio. Prima di questa modifica FT8Tab5 non
+// faceva alcuna normalizzazione: se il volume RX del 705/RedCorner non era
+// per caso gia' quasi ottimale, la decodifica poteva risultare debole o
+// assente senza nessun indizio del perche'.
+// ---------------------------------------------------------------------------
+static void normalizeBlockLevel(float* block, int n) {
+  double acc = 0.0;
+  for (int i = 0; i < n; ++i) acc += fabsf(block[i]);
+  float level = (float) (acc / n);
+  float gain = (level > 1e-6f) ? (0.1f / level) : 1.0f;
+  if (gain < 0.1f) gain = 0.1f;
+  if (gain > 10.0f) gain = 10.0f;
+  for (int i = 0; i < n; ++i) block[i] *= gain;
+}
 
 // ---------------------------------------------------------------------------
 // init() - da chiamare una volta sola, in setup(), DOPO aver avviato la
@@ -368,6 +390,7 @@ static bool poll() {
       consumed += n;
 
       if (s_blockFill >= s_mon.block_size) {
+        normalizeBlockLevel(s_blockBuf, s_mon.block_size);
         monitor_process(&s_mon, s_blockBuf);
         s_blocksFedThisSlot++;
         s_blockFill = 0;
