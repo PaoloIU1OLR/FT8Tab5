@@ -9,7 +9,8 @@
 //
 // Questo file mette insieme:
 //   - ft8_audio_source.h  (campioni audio RX, 12 kHz float)
-//   - ft8_tx_audio.h      (sintesi GFSK + riproduzione via M5.Speaker)
+//   - ft8_tx_audio.h      (sintesi GFSK + consegna digitale alla radio: via
+//                          rete per il 705 in WiFi, vedi quel file)
 //   - ft8_lib vendorizzata in src/ft8, src/fft, src/common (decodifica reale,
 //     NON una simulazione: ftx_find_candidates/ftx_decode_candidate sono le
 //     funzioni vere di kgoba/ft8_lib)
@@ -492,21 +493,31 @@ static bool send(const char* text) {
     return false;  // es. memoria esaurita: vedi ft8_tx_audio.h
   }
 
+  // FT8Tab5 (02/12/2026): niente piu' cavo audio come ripiego (richiesta
+  // esplicita dell'utente: "l'audio non deve essere mandato tramite uscita
+  // audio ma deve sfruttare... USB... oppure... UDP se in wifi") - se questa
+  // radio non ha un percorso audio DIGITALE pronto, send() fallisce subito,
+  // PRIMA di toccare il PTT: meglio un "non posso trasmettere" chiaro che
+  // accendere il TX per 12,6s senza una modulazione vera dietro (TX sprecato,
+  // e in aria solo una portante/rumore invece di FT8). Per ora solo il 705 in
+  // WiFi (AP o Rete) ha un percorso pronto (usesNetworkAudioTx(), vedi
+  // radio_icom705_link.h) - l'audio USB (QMX, 705 via USB) resta da fare,
+  // vedi ft8_tx_audio.h.
+  if (!s_radio->usesNetworkAudioTx()) {
+    return false;  // nessun percorso audio digitale per questa radio/modo - vedi nota sopra
+  }
+
   // PTT PRIMA dell'audio (margine per il rilascio dello squelch/relay TX
   // della radio), simmetrico a come viene tolto in pollTx() DOPO la fine
   // dell'audio. *** DA VERIFICARE ***: quanto margine serve davvero dipende
   // dalla radio (705 via CI-V, QMX via CAT seriale) e non e' misurabile
   // senza hardware; per ora nessun ritardo esplicito e' inserito fra
-  // setPtt(true) e play().
+  // setPtt(true) e playIcomNetwork().
   if (!s_radio->setPtt(true)) {
     return false;  // radio non supporta/non accetta il PTT via CAT
   }
 
-  // FT8Tab5 (02/12/2026): due percorsi per l'audio, scelti qui in base a
-  // come questa radio e' collegata - vedi usesNetworkAudioTx() in
-  // radio_link.h/radio_icom705_link.h e la nota in testa a ft8_tx_audio.h.
-  bool started = s_radio->usesNetworkAudioTx() ? ft8tx::playIcomNetwork() : ft8tx::play();
-  if (!started) {
+  if (!ft8tx::playIcomNetwork()) {
     s_radio->setPtt(false);  // rollback: non lasciare il PTT alzato a vuoto
     return false;
   }
