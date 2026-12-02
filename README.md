@@ -128,6 +128,26 @@ Arduino ne' eseguito. In ordine di rischio percepito:
    (`panel_ft8.h::extractDxCall`) e' un'euristica semplice sul primo/secondo
    campo del testo: non gestisce tutti i formati non-standard.
 
+## Prossimi passi (non ancora iniziati)
+
+Richiesti esplicitamente dall'utente il 02/12/2026, dopo le prime prove su
+hardware reale - solo annotati qui, nessun codice ancora scritto.
+
+- **Modalita' FT4**: slot da 7,5 s (non 15 s come FT8), pattern di
+  sincronizzazione Costas diverso, stessa famiglia di codifica LDPC/testo
+  dei messaggi ma simboli diversi. `ft8_lib` (kgoba, vendorizzata in
+  `src/ft8`) NON include FT4: servirebbe integrare (o portare a mano) i
+  sorgenti equivalenti, e rendere `ft8_engine.h` consapevole di due
+  protocolli/slot-time invece di uno solo (oggi `FT8_SLOT_TIME` e il
+  formato messaggio sono assunti FT8 ovunque nel file - vedi anche
+  `panel_ft8.h` per la UI di selezione modalita', da estendere). Lavoro
+  circoscritto ma non banale.
+- **JS8Call**: protocollo diverso da FT8/FT4 (framing, simboli e semantica
+  dei messaggi - chat libera, non solo scambio rapporto/locatore), nessuna
+  libreria gia' vendorizzata qui lo copre: servirebbe un motore di
+  codifica/decodifica dedicato scritto da zero. Probabilmente il lavoro
+  piu' grande dei due - "se possibile", come richiesto.
+
 ## Changelog
 
 - **01/12/2026** - Prima stesura della fork (questa versione): vendorizzata
