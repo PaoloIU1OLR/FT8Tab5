@@ -234,9 +234,30 @@ static unsigned long g_lastDrawMsA = 0;
 static int g_lastPanelIdxB = -1;
 static unsigned long g_lastDrawMsB = 0;
 
+// 02/12/2026: throttle, su segnalazione esplicita dell'utente dopo il primo
+// avvio su hardware reale ("quando clicco su ft8 o impostazioni ho refresh
+// continui della schermata centrale... lo rende inusabile"). PRIMA questa
+// funzione richiamava draw() e pushSprite() ad OGNI giro di loop() (circa
+// ogni 20ms, ~50 volte al secondo), senza alcuna condizione - lastDrawMs
+// esisteva gia' come parametro ma non veniva mai confrontato con nulla.
+// Ora si ridisegna solo se e' cambiato davvero qualcosa (cambio pannello,
+// resize) O il pannello segnala needsRedraw() (vedi panel_base.h) E non e'
+// comunque passato troppo poco tempo dall'ultimo ridisegno vero - cosi' un
+// pannello come SettingsPanel, che non ha un vero stato "sporco/pulito" e
+// quindi needsRedraw() sempre true, viene comunque limitato al ritmo di
+// kPanelRedrawIntervalMs invece che ridisegnato 50 volte al secondo.
+static const unsigned long kPanelRedrawIntervalMs = 120;  // ~8 Hz, pienamente reattivo al tocco mantenendo la UI ferma quando non serve ridisegnare
+
 static void drawPanelInto(M5Canvas &pc, int panelIdx, int w, int h, int x, int y,
                            int &lastPanelIdx, unsigned long &lastDrawMs) {
   bool needResize = (pc.width() != w || pc.height() != h || !pc.getBuffer());
+  bool panelChanged = (panelIdx != lastPanelIdx);
+  bool timeIsUp = (millis() - lastDrawMs) >= kPanelRedrawIntervalMs;
+
+  if (!needResize && !panelChanged && !(timeIsUp && panels[panelIdx]->needsRedraw())) {
+    return;  // niente di nuovo da mostrare adesso: non ridisegnare, non ripubblicare lo sprite
+  }
+
   if (needResize) {
     pc.createSprite(w, h);
     Theme::applyFont(pc);

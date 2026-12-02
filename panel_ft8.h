@@ -115,6 +115,7 @@ class FT8Panel : public Panel {
   // esplicitamente - vedi FT8Tab5.ino.
   void service() {
     if (!ready_) return;
+    bool wasTransmitting = ft8eng::isTransmitting();  // PRIMA di pollTx(): puo' cambiare entro questa chiamata
     if (ft8eng::poll()) {
       dirty_ = true;  // uno slot e' stato decodificato: ridisegna alla prossima draw()
     }
@@ -124,10 +125,9 @@ class FT8Panel : public Panel {
     // 15s "nostro" e il "tasto TX" (isTxEnabled()). Va chiamata spesso
     // quanto poll()/pollTx(), non solo a ogni draw() (frequenza schermo
     // piu' bassa di quella richiesta per non perdere il proprio turno).
-    bool wasTransmitting = ft8eng::isTransmitting();
     ft8eng::autoTick();
-    if (!wasTransmitting && ft8eng::isTransmitting()) {
-      dirty_ = true;  // l'automazione ha appena avviato una trasmissione: aggiorna la UI
+    if (wasTransmitting != ft8eng::isTransmitting()) {
+      dirty_ = true;  // la trasmissione e' appena iniziata O finita: aggiorna la pillola di stato
     }
   }
 
@@ -333,9 +333,11 @@ class FT8Panel : public Panel {
     (void) ev;
   }
 
-  // true se c'e' qualcosa di nuovo da ridisegnare (usato dal main loop per
-  // evitare ridisegni inutili quando non serve, come fanno gli altri pannelli)
-  bool needsRedraw() const { return dirty_; }
+  // true se c'e' qualcosa di nuovo da ridisegnare. 02/12/2026: ora e' DAVVERO
+  // usata da FT8Tab5.ino::drawPanelInto() (vedi panel_base.h per il perche')
+  // - prima esisteva ma nessuno la consultava, quindi non aveva alcun
+  // effetto sul refresh continuo segnalato dall'utente.
+  bool needsRedraw() const override { return dirty_; }
 
  private:
   // Pulsanti footer alti quanto Theme::TOUCH_MIN (64 px) + margine per il
