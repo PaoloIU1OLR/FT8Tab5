@@ -45,6 +45,21 @@
 // e' visivamente indistinguibile da un pannello "nativo" della suite invece
 // di un corpo estraneo - nessun cambiamento funzionale, stessa logica di
 // prima dietro la nuova grafica.
+//
+// 02/12/2026 (quarta passata): aggiunti tasto RX, tasto TX e selettore di
+// modalita' (Manuale / Auto CQ / Auto Risposta), su richiesta esplicita
+// dell'utente ("tasto RX e tasto TX... una modalita' manuale... AUTO CQ...
+// AUTO Risposta"). La logica vera e propria (sequenza a 6 messaggi,
+// automazione, log) e' tutta in ft8_engine.h (vedi quel file per il dettaglio
+// e il consueto *** DA VERIFICARE, MAI PROVATO IN UN QSO VERO ***); qui si
+// aggiungono solo i comandi touch e la loro resa grafica, riusando lo stesso
+// stile a pillole/pulsanti gia' in uso. Il "tasto TX" fa da interruttore
+// generale: quando e' spento NESSUN invio parte (ne' quello automatico delle
+// due modalita' Auto, ne' quello manuale dei 4 pulsanti), cosi' si puo'
+// osservare cosa farebbe l'automazione prima di armarla davvero. Il "tasto
+// RX" accende/spegne la sola pipeline audio/decodifica (utile per risparmiare
+// CPU o per una pausa, senza dover uscire dal pannello) - non esiste sul
+// QMX/RedCorner, che non ha mai RX (vedi onEnter()).
 // =============================================================================
 
 #pragma once
@@ -61,7 +76,7 @@
 class FT8Panel : public Panel {
  public:
   FT8Panel(OlrConfig &cfg, RadioLink **radioPtr)
-      : cfg_(cfg), radioPtr_(radioPtr), selected_(-1), oddSlot_(false), ready_(false) {
+      : cfg_(cfg), radioPtr_(radioPtr), selected_(-1), ready_(false) {
     // Nominativo/locatore: presi dai campi reali di OlrConfig (config.h),
     // gia' usati dagli altri pannelli (String callsign; String locator;).
     refreshIdentity();
@@ -104,6 +119,16 @@ class FT8Panel : public Panel {
       dirty_ = true;  // uno slot e' stato decodificato: ridisegna alla prossima draw()
     }
     ft8eng::pollTx();
+    // autoTick() non fa nulla in Manuale (vedi ft8_engine.h): nelle due
+    // modalita' Auto decide se e cosa trasmettere, rispettando lo slot
+    // 15s "nostro" e il "tasto TX" (isTxEnabled()). Va chiamata spesso
+    // quanto poll()/pollTx(), non solo a ogni draw() (frequenza schermo
+    // piu' bassa di quella richiesta per non perdere il proprio turno).
+    bool wasTransmitting = ft8eng::isTransmitting();
+    ft8eng::autoTick();
+    if (!wasTransmitting && ft8eng::isTransmitting()) {
+      dirty_ = true;  // l'automazione ha appena avviato una trasmissione: aggiorna la UI
+    }
   }
 
   // Layout pensato per il Tab5 reale (1280x720, vedi theme.h): righe e
@@ -155,6 +180,41 @@ class FT8Panel : public Panel {
     }
     y += 32 + 14;  // altezza pill + margine prima della card sottostante
 
+    // --- riga tasti RX/TX + selettore modalita' (nuova, 02/12/2026) ------
+    layoutToggles(y);
+    UI::pill(c, rxPill_.x, rxPill_.y, ft8audio::isRunning() ? "RX" : "RX off",
+             ft8audio::isRunning() ? UI::Pill::OK : UI::Pill::NEUTRAL);
+    UI::pill(c, txPill_.x, txPill_.y, ft8eng::isTxEnabled() ? "TX ARMATO" : "TX disarmato",
+             ft8eng::isTxEnabled() ? UI::Pill::ERR : UI::Pill::NEUTRAL);
+    static const char* kModeLabel[3] = {"Manuale", "Auto CQ", "Auto Risposta"};
+    for (int i = 0; i < 3; ++i) {
+      bool cur = ((int) ft8eng::getMode() == i);
+      UI::pill(c, modePill_[i].x, modePill_[i].y, kModeLabel[i], cur ? UI::Pill::OK : UI::Pill::NEUTRAL);
+    }
+    y = rxPill_.y + 32 + 10;
+
+    // --- riga di stato QSO (ruolo/corrispondente/tentativi/log) ----------
+    {
+      c.setTextSize(Theme::TXT_SMALL);
+      c.setTextColor(Theme::COL_TEXT_DIM);
+      char line[96];
+      if (ft8eng::s_qso.role == ft8eng::ROLE_NONE || ft8eng::s_qso.dxCall[0] == '\0') {
+        snprintf(line, sizeof(line), "Nessun QSO in corso - QSO loggati: %d", ft8eng::s_qsoLogCount);
+      } else {
+        char msg[40];
+        ft8eng::currentMessageText(msg, sizeof(msg));
+        if (ft8eng::s_qso.state == ft8eng::QSO_TX_CQ) {
+          snprintf(line, sizeof(line), "Chiamo CQ (nessuna risposta ancora) - prossimo invio: %s", msg);
+        } else {
+          snprintf(line, sizeof(line), "%s con %s - tentativi %d/%d - prossimo invio: %s",
+                   ft8eng::s_qso.role == ft8eng::ROLE_CQER ? "QSO (io CQ)" : "QSO (rispondo)",
+                   ft8eng::s_qso.dxCall, ft8eng::s_qso.retries, ft8eng::kMaxRetries, msg);
+        }
+      }
+      c.drawString(line, M, y);
+      y += 24;
+    }
+
     // --- lista messaggi decodificati, dentro una card come il resto della
     //     suite (Loop/Rotore/Waterfall): bordo sottile + titolo in alto. ---
     footerY_ = h - footerH_;
@@ -188,9 +248,15 @@ class FT8Panel : public Panel {
     }
 
     // --- pulsanti footer (UI::button, come il resto della suite) --------
+    // Attivi solo in Manuale (le due modalita' Auto decidono da sole, vedi
+    // ft8_engine.h::autoTick()) - vedi onButton(). Il pulsante 1 non si
+    // chiama piu' "Rapporto": a seconda dello stato del QSO invia la risposta
+    // con locatore, il rapporto, o la conferma R+rapporto (sequenza completa
+    // a 6 messaggi, vedi ft8_engine.h), non solo il rapporto come prima.
     layoutButtons();
-    UI::button(c, btn_[0], "CQ", UI::Btn::PRIMARY);
-    UI::button(c, btn_[1], "Rapporto", UI::Btn::SECONDARY);
+    bool manual = (ft8eng::getMode() == ft8eng::MODE_MANUAL);
+    UI::button(c, btn_[0], "CQ", manual ? UI::Btn::PRIMARY : UI::Btn::SECONDARY);
+    UI::button(c, btn_[1], "Invia", UI::Btn::SECONDARY);
     UI::button(c, btn_[2], "RR73", UI::Btn::SECONDARY);
     UI::button(c, btn_[3], "73", UI::Btn::SECONDARY);
 
@@ -206,20 +272,58 @@ class FT8Panel : public Panel {
       return;
     }
 
+    // Riga RX / TX / modalita' (vedi layoutToggles(), chiamata da draw() con
+    // la stessa topY salvata in togglesY_).
+    layoutToggles(togglesY_);
+    if (UI::hit(x, y, rxPill_)) {
+      if (ft8audio::isRunning()) ft8audio::stop(); else if (cfg_.radioType == 0) ft8audio::icomStart();
+      dirty_ = true;
+      return;
+    }
+    if (UI::hit(x, y, txPill_)) {
+      ft8eng::setTxEnabled(!ft8eng::isTxEnabled());
+      dirty_ = true;
+      return;
+    }
+    for (int i = 0; i < 3; ++i) {
+      if (UI::hit(x, y, modePill_[i])) {
+        ft8eng::setMode((ft8eng::OperMode) i);
+        selected_ = -1;
+        dirty_ = true;
+        return;
+      }
+    }
+
     int row = (y - listTop_) / (Theme::TOUCH_MIN / 2);
     if (row >= 0 && row < rowsShown_) {
       selected_ = rowsFirst_ + row;
       dirty_ = true;
 
-      // Selezionare un CQ altrui avvia (manualmente, non in automatico - vedi
-      // nota in ft8_engine.h) il contesto di QSO verso quel nominativo, cosi'
-      // i pulsanti "Rapporto"/"RR73"/"73" sanno a chi rivolgersi.
+      // Selezionare un CQ altrui avvia (manualmente) il contesto di QSO verso
+      // quel nominativo, cosi' il pulsante "Invia" sa a chi rivolgersi e cosa
+      // mandare (risposta con locatore, poi rapporto, poi conferma - vedi
+      // ft8_engine.h). Solo in Manuale: nelle due modalita' Auto la lista e'
+      // solo informativa, la selezione non deve interferire con
+      // l'automazione (che si aggancia da sola al primo contatto utile).
+      if (ft8eng::getMode() != ft8eng::MODE_MANUAL) return;
       ft8eng::DecodedMessage msgs[ft8eng::kMaxKeptMessages];
       int n = ft8eng::getRecentMessages(msgs, ft8eng::kMaxKeptMessages);
-      if (selected_ >= 0 && selected_ < n) {
-        extractDxCall(msgs[selected_].text, ft8eng::s_qso.dxCall, sizeof(ft8eng::s_qso.dxCall));
-        ft8eng::s_qso.state = ft8eng::QSO_CALLING;
-      }
+      if (selected_ < 0 || selected_ >= n) return;
+
+      char tokens[6][16];
+      int nt = ft8eng::tokenizeMsg(msgs[selected_].text, tokens);
+      if (nt < 3 || strcmp(tokens[0], "CQ") != 0) return;  // selezionabili solo i CQ altrui
+      const char* call = tokens[nt - 2];
+      const char* grid = tokens[nt - 1];
+      if (ft8eng::classifyToken(grid) != ft8eng::TK_GRID) return;
+      if (strcmp(call, myCall_) == 0) return;  // non si risponde a se stessi
+
+      strncpy(ft8eng::s_qso.dxCall, call, sizeof(ft8eng::s_qso.dxCall) - 1);
+      ft8eng::s_qso.dxCall[sizeof(ft8eng::s_qso.dxCall) - 1] = '\0';
+      strncpy(ft8eng::s_qso.dxGrid, grid, sizeof(ft8eng::s_qso.dxGrid) - 1);
+      ft8eng::s_qso.dxGrid[sizeof(ft8eng::s_qso.dxGrid) - 1] = '\0';
+      ft8eng::s_qso.role = ft8eng::ROLE_ANSWERER;
+      ft8eng::enterState(ft8eng::QSO_TX_REPLY);
     }
   }
 
@@ -245,7 +349,6 @@ class FT8Panel : public Panel {
   char myCall_[16];
   char myGrid_[8];
   int selected_;
-  bool oddSlot_;
   bool ready_;
   bool dirty_ = true;
 
@@ -254,9 +357,36 @@ class FT8Panel : public Panel {
   int footerY_ = 0;
   int listTop_ = 0;        // prima riga utile della lista, sotto il titolo della card
   UI::Rect card_;          // area della card "Decodifiche" (UI::card(), vedi draw())
-  UI::Rect btn_[4];        // CQ / Rapporto / RR73 / 73 - calcolati da layoutButtons()
+  UI::Rect btn_[4];        // CQ / Invia / RR73 / 73 - calcolati da layoutButtons()
+  UI::Rect rxPill_, txPill_, modePill_[3];  // riga tasti RX/TX + modalita' - calcolati da layoutToggles()
   int panelW_ = 0;  // dimensioni dell'ultimo canvas ricevuto da draw() - onTouch()
   int panelH_ = 0;  // non riceve un canvas, quindi non puo' leggerle da solo
+  int togglesY_ = 0;  // y della riga RX/TX/modalita' nell'ultimo draw() - onTouch() la riusa (vedi layoutToggles())
+
+  // Calcola i Rect della riga "RX / TX / modalita'" (stesso schema di
+  // layoutButtons(): chiamata sia da draw() che da onTouch(), cosi' i due
+  // restano d'accordo). Larghezze FISSE (non calcolate dal testo, a
+  // differenza di UI::pill() che si auto-dimensiona per il disegno): onTouch()
+  // non ha un canvas per misurare il testo, quindi l'area di tocco puo'
+  // risultare un po' piu' larga/stretta della pillola disegnata - accettabile,
+  // stessa filosofia di "margini di tolleranza generosi" gia' dichiarata in
+  // testa al file.
+  void layoutToggles(int topY) {
+    togglesY_ = topY;
+    const int M = 16;
+    const int gap = 10;
+    const int h = 32;
+    int x = M;
+    rxPill_ = {x, topY, 80, h};
+    x += 80 + gap;
+    txPill_ = {x, topY, 150, h};
+    x += 150 + gap;
+    const int modeW = 150;
+    for (int i = 0; i < 3; ++i) {
+      modePill_[i] = {x, topY, modeW, h};
+      x += modeW + gap;
+    }
+  }
 
   void refreshIdentity() {
     const char* callsignCStr = (cfg_.callsign.length() > 0) ? cfg_.callsign.c_str() : "NOCALL";
@@ -284,67 +414,49 @@ class FT8Panel : public Panel {
     }
   }
 
-  // Estrae il secondo campo di un messaggio FT8 standard "A B ..." come
-  // probabile nominativo del corrispondente, quando il campo A e' "CQ" o il
-  // proprio nominativo. Euristica semplice e dichiaratamente imperfetta: non
-  // gestisce prefissi/suffissi non standard, messaggi di tipo "free text",
-  // ne' i nominativi "hashati" non risolti (quelli che ftx_message_decode
-  // non e' riuscito a tradurre restano come placeholder "..." nel testo).
-  // *** DA VERIFICARE ***: va validata con traffico FT8 reale.
-  static void extractDxCall(const char* text, char* out, size_t outLen) {
-    out[0] = '\0';
-    char buf[48];
-    strncpy(buf, text, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\0';
-
-    char* tokens[6];
-    int nt = 0;
-    char* saveptr = nullptr;
-    char* tok = strtok_r(buf, " ", &saveptr);
-    while (tok != nullptr && nt < 6) {
-      tokens[nt++] = tok;
-      tok = strtok_r(nullptr, " ", &saveptr);
-    }
-    if (nt < 2) return;
-
-    const char* candidate = tokens[0];
-    if (strcmp(tokens[0], "CQ") == 0 && nt >= 3) {
-      candidate = tokens[1];  // "CQ <nominativo> <locatore>" oppure "CQ POTA <nominativo> ..."
-    }
-    strncpy(out, candidate, outLen - 1);
-    out[outLen - 1] = '\0';
-  }
+  // (La vecchia extractDxCall() euristica e' stata sostituita dal
+  // tokenizzatore/classificatore condiviso di ft8_engine.h - vedi onTouch()
+  // sopra - cosi' manuale e automatico riconoscono i messaggi allo stesso
+  // modo invece di avere due logiche di parsing separate e potenzialmente
+  // disallineate.)
 
   void onButton(int idx) {
     if (!ready_ || ft8eng::isTransmitting()) return;
+    if (ft8eng::getMode() != ft8eng::MODE_MANUAL) return;  // in Auto CQ/Auto Risposta decide solo autoTick()
+    if (!ft8eng::isTxEnabled()) return;  // "tasto TX" disarmato: nessun invio, nemmeno manuale
 
     char text[40];
+    bool closing = false;  // RR73/73 manuali chiudono e loggano subito, come fa autoTick()
     switch (idx) {
-      case 0:  // CQ
-        snprintf(text, sizeof(text), "CQ %s %s", myCall_, myGrid_);
-        oddSlot_ = (((int64_t) (millis() / 1000)) % 2) != 0;  // scelta slot arbitraria al momento del CQ
-        ft8eng::s_qso.state = ft8eng::QSO_CALLING;
+      case 0:  // CQ - avvia un nuovo QSO come chiamante (ruolo CQer)
+        ft8eng::s_qso.role = ft8eng::ROLE_CQER;
+        ft8eng::oddSlotTx_ = (((int64_t) (millis() / 1000)) % 2) != 0;  // scelta slot arbitraria al momento del CQ
+        ft8eng::enterState(ft8eng::QSO_TX_CQ);
+        ft8eng::formatCq(text, sizeof(text));
         break;
-      case 1:  // Rapporto (risposta a un CQ selezionato, o scambio rapporto)
-        if (ft8eng::s_qso.dxCall[0] == '\0') return;
-        snprintf(text, sizeof(text), "%s %s %+d", ft8eng::s_qso.dxCall, myCall_, ft8eng::kDefaultReport);
-        ft8eng::s_qso.state = ft8eng::QSO_SENT_REPORT;
+      case 1:  // Invio contestuale: risposta con locatore / rapporto / conferma,
+               // a seconda di dove siamo nella sequenza (vedi currentMessageText())
+        if (!ft8eng::currentMessageText(text, sizeof(text))) return;  // nulla da inviare (IDLE/DONE)
         break;
-      case 2:  // RR73
+      case 2:  // RR73 - chiude il QSO lato CQer (override manuale: basta avere un dxCall)
         if (ft8eng::s_qso.dxCall[0] == '\0') return;
-        snprintf(text, sizeof(text), "%s %s RR73", ft8eng::s_qso.dxCall, myCall_);
-        ft8eng::s_qso.state = ft8eng::QSO_SENT_RRR;
+        ft8eng::formatRR73(text, sizeof(text));
+        closing = true;
         break;
-      case 3:  // 73
+      case 3:  // 73 - chiude il QSO lato Answerer (override manuale)
         if (ft8eng::s_qso.dxCall[0] == '\0') return;
-        snprintf(text, sizeof(text), "%s %s 73", ft8eng::s_qso.dxCall, myCall_);
-        ft8eng::s_qso.state = ft8eng::QSO_DONE;
+        ft8eng::format73(text, sizeof(text));
+        closing = true;
         break;
       default:
         return;
     }
 
-    ft8eng::send(text);
+    if (ft8eng::send(text) && closing) {
+      ft8eng::qsoLogThis();
+      ft8eng::s_qso.role = ft8eng::ROLE_NONE;
+      ft8eng::s_qso.state = ft8eng::QSO_DONE;
+    }
     dirty_ = true;
   }
 };

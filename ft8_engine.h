@@ -45,6 +45,8 @@
 #include <sys/time.h>
 #include <string.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <ctype.h>
 #include <math.h>
 
 #include "src/ft8/decode.h"
@@ -279,6 +281,13 @@ static int64_t slotStartFor(double epochSeconds) {
 // core del P4, cosa che questa v1 NON fa (gira nello stesso loop/task del
 // resto della UI, in modo volutamente semplice per la prima verifica).
 // ---------------------------------------------------------------------------
+// Forward declaration: la macchina a stati del QSO (piu' sotto, insieme a
+// QsoContext/QsoState) deve vedere OGNI messaggio appena decodificato per
+// poter funzionare in automatico (Auto CQ / Auto Risposta) - in modalita'
+// Manuale la stessa funzione aggiorna comunque lo stato "a cosa stiamo
+// rispondendo" senza mai trasmettere da sola (vedi autoProcessDecodedMessage()).
+static void autoProcessDecodedMessage(const DecodedMessage& dm);
+
 static void decodeSlot(int64_t slotEpoch) {
   const ftx_waterfall_t* wf = &s_mon.wf;
 
@@ -335,6 +344,7 @@ static void decodeSlot(int64_t slotEpoch) {
     out.text[sizeof(out.text) - 1] = '\0';
 
     pushMessage(out);
+    autoProcessDecodedMessage(out);
   }
 }
 
@@ -417,42 +427,125 @@ static bool poll() {
 //   - lascia alla UI (panel_ft8.h) il compito, molto piu' semplice, di
 //     costruire la stringa giusta a partire sullo stato del QSO.
 //
-// Il motore qui sotto fornisce un piccolo "assistente di QSO" che SUGGERISCE
-// il prossimo messaggio standard da inviare dato lo stato della sequenza, ma
-// NON trasmette mai da solo senza che la UI chiami esplicitamente send():
-// l'automazione completa (invio automatico della risposta appena decodificata
-// una chiamata) e' stata deliberatamente esclusa da questa v1 - su una banda
-// affollata un bug nella logica di sequenza puo' generare trasmissioni fuori
-// posto/fuori turno, e senza un vero QSO di prova su hardware reale per
-// validarla non e' prudente lasciarla fare da sola. Il tocco dell'operatore
-// resta nel loop.
+// 02/12/2026: riscritto su richiesta esplicita dell'utente, che ha chiesto
+// pulsanti RX/TX, una modalita' Manuale "come JTDX/WSJT" (sequenza classica a
+// 6 messaggi: CQ -> rapporto di ritorno (call+locatore) -> rapporto -> ack
+// (R+rapporto) -> RR73 -> 73), una modalita' AUTO CQ (chiama CQ, fa il QSO da
+// solo con il primo che risponde, logga, riparte con un altro CQ) e una
+// modalita' AUTO RISPOSTA (resta in ascolto, risponde al primo CQ sentito, 3
+// tentativi poi torna ad ascoltare). Questo SOSTITUISCE la scelta precedente
+// (v1, commento qui sopra rimasto per memoria storica) di non automatizzare
+// mai l'invio: su richiesta esplicita dell'utente lo facciamo ora, ma vale la
+// stessa cautela di sempre in questo progetto -> *** DA VERIFICARE SU
+// HARDWARE REALE, MAI PROVATA IN UN QSO VERO ***. In particolare non e' mai
+// stata validata la logica di aggancio al "primo che risponde"/"primo CQ
+// sentito" su una banda affollata con piu' stazioni in parallelo: in teoria
+// resta agganciata al primo nominativo (dxCall) che trova e ignora gli altri
+// finche' non conclude o abbandona quel contatto, ma va verificato in aria.
 // =============================================================================
 
+enum QsoRole {
+  ROLE_NONE = 0,      // nessun ruolo: non stiamo ne' chiamando CQ ne' rispondendo a qualcuno
+  ROLE_CQER = 1,       // siamo noi ad aver chiamato CQ
+  ROLE_ANSWERER = 2    // abbiamo risposto al CQ di qualcun altro
+};
+
+// Sequenza classica WSJT-X/JTDX (6 messaggi), suddivisa per ruolo:
+//   CQer:      TX_CQ ("CQ MYCALL MYGRID")
+//              -> (rx: "MYCALL HISCALL GRID")
+//              -> TX_REPORT ("HISCALL MYCALL +NN")
+//              -> (rx: "MYCALL HISCALL R+NN")
+//              -> TX_RR73 ("HISCALL MYCALL RR73") -> chiude subito, non aspetta altro
+//   Answerer:  TX_REPLY ("HISCALL MYCALL GRID")
+//              -> (rx: "MYCALL HISCALL +NN")
+//              -> TX_ACK ("HISCALL MYCALL R+NN")
+//              -> (rx: "MYCALL HISCALL RR73" -> chiude subito)
+//                 (rx: "MYCALL HISCALL RRR"  -> TX_73 ("HISCALL MYCALL 73") -> chiude)
+// Ogni valore rappresenta "la prossima cosa che dobbiamo trasmettere" (anche
+// se non ancora trasmessa fisicamente: vedi autoTick()), non "l'ultima gia'
+// inviata" - stessa convenzione gia' usata dal codice precedente (lo stato si
+// imposta PRIMA di chiamare send()).
 enum QsoState {
-  QSO_IDLE = 0,       // nessun QSO in corso
-  QSO_CALLING = 1,    // ho chiamato (CQ o risposta a un CQ), aspetto risposta
-  QSO_SENT_REPORT = 2,   // ho mandato il rapporto (es. "DL1ABC IU1OLR -12")
-  QSO_SENT_RRR = 3,      // ho mandato RRR/RR73
-  QSO_DONE = 4           // QSO completato (73 inviato o ricevuto)
+  QSO_IDLE = 0,        // nessun QSO in corso
+  QSO_TX_CQ = 1,       // prossimo invio: CQ (CQer)
+  QSO_TX_REPLY = 2,    // prossimo invio: risposta a un CQ altrui, con locatore (Answerer)
+  QSO_TX_REPORT = 3,   // prossimo invio: rapporto (CQer)
+  QSO_TX_ACK = 4,      // prossimo invio: conferma rapporto, R+NN (Answerer)
+  QSO_TX_RR73 = 5,     // prossimo invio: RR73, chiude il QSO lato CQer
+  QSO_TX_73 = 6,       // prossimo invio: 73, chiude il QSO lato Answerer
+  QSO_DONE = 7         // QSO concluso (e loggato)
+};
+
+// Modalita' operativa, selezionabile dalla UI (panel_ft8.h): Manuale lascia
+// tutte le decisioni all'operatore (solo i 4 pulsanti, mai invio automatico);
+// le due Auto* fanno tutto da sole mentre il "tasto TX" e' armato (vedi
+// txEnabled_ sotto) - vedi autoTick().
+enum OperMode {
+  MODE_MANUAL = 0,
+  MODE_AUTO_CQ = 1,
+  MODE_AUTO_ANSWER = 2
 };
 
 struct QsoContext {
   char myCall[16];
   char myGrid[8];
   char dxCall[16];
-  int reportSent;   // dB, placeholder finche' non si decide come stimarlo (vedi nota sotto)
+  char dxGrid[8];     // locatore del corrispondente (per il log finale)
+  int reportSent;     // dB, placeholder finche' non si decide come stimarlo (vedi nota sotto)
   int reportRecv;
+  QsoRole role;
   QsoState state;
+  int retries;        // trasmissioni ripetute in questo stato senza progresso (vedi autoTick())
 };
 
 static QsoContext s_qso;
+static OperMode s_mode = MODE_MANUAL;
+static bool txEnabled_ = false;   // "tasto TX": finche' e' spento l'automazione segue il traffico ma non trasmette mai
+static bool oddSlotTx_ = false;   // meta' dei 15s in cui trasmettiamo in QUESTO QSO (vedi isMySlotNow())
+static int64_t s_lastAutoTxSlot = -1;  // ultimo slot in cui autoTick() ha gia' trasmesso (evita doppio invio nello stesso slot)
+
+// "3 tentativi poi torna in autorisposta" (richiesta esplicita dell'utente,
+// per Auto Risposta): applichiamo lo stesso limite, per coerenza/sicurezza,
+// anche agli stati "in attesa" di un QSO di Auto CQ gia' avviato - SOLO il CQ
+// iniziale resta a ripetizione illimitata (e' la sua natura: si continua a
+// chiamare CQ finche' non risponde qualcuno, vedi autoTick()).
+static const int kMaxRetries = 3;
 
 static void qsoReset(const char* myCall, const char* myGrid) {
   memset(&s_qso, 0, sizeof(s_qso));
   strncpy(s_qso.myCall, myCall, sizeof(s_qso.myCall) - 1);
   strncpy(s_qso.myGrid, myGrid, sizeof(s_qso.myGrid) - 1);
+  s_qso.role = ROLE_NONE;
   s_qso.state = QSO_IDLE;
+  // Rientrare nel pannello riparte sempre da Manuale e TX disarmato: dato che
+  // qui si parla di trasmissioni automatiche mai provate in aria, e' piu'
+  // sicuro che l'operatore debba riscegliere ogni volta la modalita' e
+  // riarmare il TX, invece di ritrovarsi un Auto CQ gia' attivo da una
+  // sessione precedente del pannello.
+  s_mode = MODE_MANUAL;
+  txEnabled_ = false;
+  oddSlotTx_ = false;
+  s_lastAutoTxSlot = -1;
 }
+
+static void setMode(OperMode m) {
+  // Cambiare modalita' a meta' di un QSO e' ambiguo (soprattutto passando a
+  // Manuale mentre l'automazione era in attesa di una risposta): si
+  // preferisce sempre ripartire puliti piuttosto che lasciare uno stato a
+  // meta' che poi nessuno fa avanzare.
+  s_mode = m;
+  s_qso.role = ROLE_NONE;
+  s_qso.state = QSO_IDLE;
+  s_qso.dxCall[0] = '\0';
+  s_qso.dxGrid[0] = '\0';
+  s_qso.retries = 0;
+  s_lastAutoTxSlot = -1;
+}
+
+static OperMode getMode() { return s_mode; }
+
+static void setTxEnabled(bool on) { txEnabled_ = on; }
+static bool isTxEnabled() { return txEnabled_; }
 
 // NOTA SUL RAPPORTO (dB): WSJT-X calcola il rapporto FT8 da -24 a +(qualche
 // unita') in base al SNR stimato durante la decodifica. ft8_lib (la libreria
@@ -555,6 +648,287 @@ static bool isMySlotNow(bool txOddSlot) {
   int64_t slot = (int64_t) floor(utcNow() / (double) FT8_SLOT_TIME);
   bool odd = (slot % 2) != 0;
   return odd == txOddSlot;
+}
+
+// =============================================================================
+// Automazione QSO (Auto CQ / Auto Risposta) + log minimale.
+//
+// *** DA VERIFICARE SU HARDWARE REALE, MAI PROVATA IN UN QSO VERO *** (vedi
+// nota in testa alla sezione QSO sopra).
+// =============================================================================
+
+// --- formattatori dei 6 messaggi standard, a partire da s_qso -------------
+static void formatCq(char* out, size_t n)     { snprintf(out, n, "CQ %s %s", s_qso.myCall, s_qso.myGrid); }
+static void formatReply(char* out, size_t n)  { snprintf(out, n, "%s %s %s", s_qso.dxCall, s_qso.myCall, s_qso.myGrid); }
+static void formatReport(char* out, size_t n) { snprintf(out, n, "%s %s %+d", s_qso.dxCall, s_qso.myCall, s_qso.reportSent); }
+static void formatAck(char* out, size_t n)    { snprintf(out, n, "%s %s R%+d", s_qso.dxCall, s_qso.myCall, s_qso.reportSent); }
+static void formatRR73(char* out, size_t n)   { snprintf(out, n, "%s %s RR73", s_qso.dxCall, s_qso.myCall); }
+static void format73(char* out, size_t n)     { snprintf(out, n, "%s %s 73", s_qso.dxCall, s_qso.myCall); }
+
+// Scrive in out il testo che verrebbe trasmesso ORA per lo stato corrente
+// (usata sia dalla UI manuale, per mostrare/inviare il messaggio "giusto" al
+// posto dei 4 pulsanti fissi di prima, sia da autoTick()). Torna false se lo
+// stato corrente non corrisponde a nessun invio (IDLE/DONE).
+static bool currentMessageText(char* out, size_t n) {
+  switch (s_qso.state) {
+    case QSO_TX_CQ:     formatCq(out, n); return true;
+    case QSO_TX_REPLY:  formatReply(out, n); return true;
+    case QSO_TX_REPORT: formatReport(out, n); return true;
+    case QSO_TX_ACK:    formatAck(out, n); return true;
+    case QSO_TX_RR73:   formatRR73(out, n); return true;
+    case QSO_TX_73:     format73(out, n); return true;
+    default: out[0] = '\0'; return false;
+  }
+}
+
+// --- tokenizzazione/classificazione di un messaggio FT8 standard ----------
+// Stessa idea di extractDxCall() in panel_ft8.h, generalizzata: qui serve
+// anche distinguere locatore/rapporto/RRR/RR73/73, non solo il nominativo.
+static int tokenizeMsg(const char* text, char tokens[6][16]) {
+  char buf[48];
+  strncpy(buf, text, sizeof(buf) - 1);
+  buf[sizeof(buf) - 1] = '\0';
+  int nt = 0;
+  char* saveptr = nullptr;
+  char* tok = strtok_r(buf, " ", &saveptr);
+  while (tok != nullptr && nt < 6) {
+    strncpy(tokens[nt], tok, 15);
+    tokens[nt][15] = '\0';
+    nt++;
+    tok = strtok_r(nullptr, " ", &saveptr);
+  }
+  return nt;
+}
+
+enum TokenKind { TK_GRID, TK_REPORT, TK_ACK, TK_RRR, TK_RR73, TK_73, TK_OTHER };
+
+static TokenKind classifyToken(const char* t) {
+  size_t len = strlen(t);
+  if (strcmp(t, "RRR") == 0) return TK_RRR;
+  if (strcmp(t, "RR73") == 0) return TK_RR73;
+  if (strcmp(t, "73") == 0) return TK_73;
+  if ((t[0] == '+' || t[0] == '-') && len >= 2 && len <= 3) {
+    bool digits = true;
+    for (size_t i = 1; i < len; i++) if (!isdigit((unsigned char) t[i])) digits = false;
+    if (digits) return TK_REPORT;
+  }
+  if (t[0] == 'R' && len >= 3 && len <= 4 && (t[1] == '+' || t[1] == '-')) {
+    bool digits = true;
+    for (size_t i = 2; i < len; i++) if (!isdigit((unsigned char) t[i])) digits = false;
+    if (digits) return TK_ACK;
+  }
+  // locatore Maidenhead: 2 lettere + 2 cifre (+ opzionali altre 2 lettere), es. "JN45"/"JN45CD"
+  if (len == 4 || len == 6) {
+    bool ok = isalpha((unsigned char) t[0]) && isalpha((unsigned char) t[1]) &&
+              isdigit((unsigned char) t[2]) && isdigit((unsigned char) t[3]);
+    if (ok && len == 6) ok = isalpha((unsigned char) t[4]) && isalpha((unsigned char) t[5]);
+    if (ok) return TK_GRID;
+  }
+  return TK_OTHER;
+}
+
+static int reportValue(const char* t) { return atoi(t); }       // "+05"/"-12" -> intero con segno
+static int ackValue(const char* t)    { return atoi(t + 1); }   // "R+05"/"R-12" -> intero con segno (salta la "R")
+
+// --- log QSO minimale, solo in RAM --------------------------------------
+// *** DA VERIFICARE ***: non esiste ancora, in questo sketch separato, un
+// equivalente del "Light QRP Log" di OLR Suite Tab5/Cardputer ADV (ne' SD ne'
+// flash qui) - per soddisfare "a termine qso... va messo a log" si tiene per
+// ora un log in RAM (perso al riavvio), visibile dalla UI (panel_ft8.h). Se
+// in futuro FT8Tab5 viene integrato nella suite principale, questo e' il
+// punto giusto per scrivere invece sul log vero (ADIF su SD, stesso formato
+// del resto del progetto).
+struct QsoLogEntry {
+  char call[16];
+  char grid[8];
+  int reportSent;
+  int reportRecv;
+  int64_t epoch;
+};
+static const int kMaxQsoLog = 20;
+static QsoLogEntry s_qsoLog[kMaxQsoLog];
+static int s_qsoLogCount = 0;
+static int s_qsoLogHead = 0;
+
+static void qsoLogAdd(const QsoLogEntry& e) {
+  s_qsoLog[s_qsoLogHead] = e;
+  s_qsoLogHead = (s_qsoLogHead + 1) % kMaxQsoLog;
+  if (s_qsoLogCount < kMaxQsoLog) s_qsoLogCount++;
+}
+
+static int getRecentQsoLog(QsoLogEntry* out, int maxOut) {
+  int n = (s_qsoLogCount < maxOut) ? s_qsoLogCount : maxOut;
+  for (int i = 0; i < n; ++i) {
+    int idx = (s_qsoLogHead - n + i + kMaxQsoLog * 4) % kMaxQsoLog;
+    out[i] = s_qsoLog[idx];
+  }
+  return n;
+}
+
+static void qsoLogThis() {
+  QsoLogEntry e;
+  strncpy(e.call, s_qso.dxCall, sizeof(e.call) - 1); e.call[sizeof(e.call) - 1] = '\0';
+  strncpy(e.grid, s_qso.dxGrid, sizeof(e.grid) - 1); e.grid[sizeof(e.grid) - 1] = '\0';
+  e.reportSent = s_qso.reportSent;
+  e.reportRecv = s_qso.reportRecv;
+  e.epoch = (int64_t) utcNow();
+  qsoLogAdd(e);
+}
+
+// Entra in un nuovo stato "in attesa di trasmettere" azzerando il contatore
+// di ritrasmissioni - forza anche un invio alla prossima occasione utile
+// (s_lastAutoTxSlot = -1, vedi autoTick()).
+static void enterState(QsoState st) {
+  s_qso.state = st;
+  s_qso.retries = 0;
+  s_lastAutoTxSlot = -1;
+}
+
+// 3 tentativi esauriti senza risposta: si molla questo contatto. Per Auto CQ
+// si torna a IDLE (autoTick() ripartira' subito con un altro CQ); per Auto
+// Risposta si torna a IDLE in ascolto di un nuovo CQ ("torna in autorisposta",
+// richiesta esplicita dell'utente).
+static void autoAbandon() {
+  s_qso.role = ROLE_NONE;
+  s_qso.state = QSO_IDLE;
+  s_qso.dxCall[0] = '\0';
+  s_qso.dxGrid[0] = '\0';
+  s_qso.retries = 0;
+}
+
+// Chiamata da decodeSlot() per OGNI messaggio appena decodificato (sia in
+// manuale che nelle due modalita' Auto): aggiorna la macchina a stati quando
+// il messaggio e' rilevante, ma NON trasmette mai direttamente - l'invio vero
+// e proprio resta compito di autoTick() (Auto*) o dei pulsanti (Manuale),
+// cosi' la UI vede comunque avanzare lo stato/il "prossimo messaggio
+// suggerito" anche in modalita' Manuale, senza che nulla parta da solo.
+static void autoProcessDecodedMessage(const DecodedMessage& dm) {
+  char tokens[6][16];
+  int nt = tokenizeMsg(dm.text, tokens);
+  if (nt < 3) return;
+
+  // --- CQ di qualcun altro: rilevante solo per Auto Risposta, e solo se
+  //     siamo liberi (nessun altro QSO gia' in corso) ----------------------
+  if (strcmp(tokens[0], "CQ") == 0) {
+    if (s_mode != MODE_AUTO_ANSWER) return;
+    if (s_qso.role != ROLE_NONE || s_qso.state != QSO_IDLE) return;
+    const char* call = tokens[nt - 2];
+    const char* grid = tokens[nt - 1];
+    if (classifyToken(grid) != TK_GRID) return;  // "CQ DX"/formati non standard senza locatore: ignorato
+    if (strcmp(call, s_qso.myCall) == 0) return;  // non rispondere a se stessi (eco/loopback)
+
+    strncpy(s_qso.dxCall, call, sizeof(s_qso.dxCall) - 1); s_qso.dxCall[sizeof(s_qso.dxCall) - 1] = '\0';
+    strncpy(s_qso.dxGrid, grid, sizeof(s_qso.dxGrid) - 1); s_qso.dxGrid[sizeof(s_qso.dxGrid) - 1] = '\0';
+
+    // *** DA VERIFICARE, MAI PROVATO IN ARIA ***: convenzione standard FT8,
+    // rispondere nella meta' OPPOSTA a quella del chiamante (altrimenti si
+    // trasmetterebbe sopra chi sta ancora chiamando CQ nello stesso slot).
+    bool cqOdd = ((dm.slotEpoch / FT8_SLOT_TIME) % 2) != 0;
+    oddSlotTx_ = !cqOdd;
+
+    s_qso.role = ROLE_ANSWERER;
+    enterState(QSO_TX_REPLY);
+    return;
+  }
+
+  // --- messaggio diretto: deve essere rivolto A noi e provenire dal nostro
+  //     corrispondente attuale (ignoriamo tutto il resto: restiamo agganciati
+  //     al primo contatto finche' non si chiude o si abbandona) ------------
+  if (s_qso.role == ROLE_NONE || s_qso.dxCall[0] == '\0') return;
+  if (strcmp(tokens[0], s_qso.myCall) != 0) return;
+  if (strcmp(tokens[1], s_qso.dxCall) != 0) return;
+
+  TokenKind k = classifyToken(tokens[2]);
+
+  if (s_qso.role == ROLE_CQER) {
+    if (s_qso.state == QSO_TX_CQ && k == TK_GRID) {
+      strncpy(s_qso.dxGrid, tokens[2], sizeof(s_qso.dxGrid) - 1); s_qso.dxGrid[sizeof(s_qso.dxGrid) - 1] = '\0';
+      s_qso.reportSent = kDefaultReport;  // *** DA VERIFICARE ***: vedi nota su kDefaultReport sopra
+      enterState(QSO_TX_REPORT);
+    } else if (s_qso.state == QSO_TX_REPORT && k == TK_ACK) {
+      s_qso.reportRecv = ackValue(tokens[2]);
+      enterState(QSO_TX_RR73);
+    }
+    // TK_RRR/TK_RR73/TK_73 qui non dovrebbero capitare (li manda l'Answerer,
+    // e come CQer chiudiamo subito con RR73 senza aspettarli): ignorati.
+  } else if (s_qso.role == ROLE_ANSWERER) {
+    if (s_qso.state == QSO_TX_REPLY && k == TK_REPORT) {
+      s_qso.reportRecv = reportValue(tokens[2]);
+      s_qso.reportSent = kDefaultReport;  // *** DA VERIFICARE ***: vedi nota su kDefaultReport sopra
+      enterState(QSO_TX_ACK);
+    } else if (s_qso.state == QSO_TX_ACK && (k == TK_RR73 || k == TK_RRR)) {
+      if (k == TK_RR73) {
+        // L'altro capo ha gia' chiuso con RR73: non serve altro, QSO concluso.
+        qsoLogThis();
+        s_qso.role = ROLE_NONE;
+        s_qso.state = QSO_DONE;
+      } else {
+        enterState(QSO_TX_73);  // RRR semplice (non RR73): tocca a noi chiudere con 73
+      }
+    }
+  }
+}
+
+// Da chiamare ad ogni giro, tanto spesso quanto poll()/pollTx() (vedi
+// FT8Panel::service() in panel_ft8.h): in Manuale non fa nulla (l'operatore
+// decide sempre tramite i pulsanti); nelle due modalita' Auto trasmette da
+// sola quando e' il nostro turno (isMySlotNow()) e il "tasto TX" e' armato
+// (txEnabled_) - se il TX e' disarmato l'automazione segue comunque il
+// traffico (autoProcessDecodedMessage() resta attivo) ma non trasmette mai,
+// cosi' si puo' osservare cosa farebbe prima di armarla davvero.
+static void autoTick() {
+  if (txBusy_) return;             // non si decide nulla di nuovo mentre si sta gia' trasmettendo
+  if (s_mode == MODE_MANUAL) return;
+
+  if (s_mode == MODE_AUTO_CQ) {
+    if (s_qso.role == ROLE_NONE && s_qso.state == QSO_IDLE) {
+      // "si riparte con un altro CQ" (anche dopo un QSO appena concluso/
+      // abbandonato): scelta libera e arbitraria della meta' di slot, come
+      // gia' faceva il pulsante manuale "CQ".
+      oddSlotTx_ = (((int64_t) (millis() / 1000)) % 2) != 0;
+      s_qso.role = ROLE_CQER;
+      enterState(QSO_TX_CQ);
+    }
+  } else if (s_mode == MODE_AUTO_ANSWER) {
+    if (s_qso.role == ROLE_NONE && s_qso.state == QSO_IDLE) {
+      return;  // aspetta che autoProcessDecodedMessage() trovi un CQ a cui agganciarsi
+    }
+  }
+
+  if (s_qso.state == QSO_IDLE || s_qso.state == QSO_DONE) return;
+
+  if (!isMySlotNow(oddSlotTx_)) return;
+  int64_t slot = (int64_t) floor(utcNow() / (double) FT8_SLOT_TIME);
+  if (slot == s_lastAutoTxSlot) return;  // gia' trasmesso in questo slot, aspetta il prossimo nostro turno
+
+  // Stati "terminali": chiudono il QSO subito dopo l'invio, senza aspettare
+  // un'ulteriore risposta (RR73/73 sono per definizione l'ultima parola).
+  if (s_qso.state == QSO_TX_RR73 || s_qso.state == QSO_TX_73) {
+    char text[40];
+    currentMessageText(text, sizeof(text));
+    if (txEnabled_ && send(text)) {
+      s_lastAutoTxSlot = slot;
+      qsoLogThis();
+      s_qso.role = ROLE_NONE;
+      s_qso.state = QSO_DONE;  // il prossimo giro (role==NONE) fa ripartire Auto CQ/torna in ascolto Auto Risposta
+    }
+    return;
+  }
+
+  // Stati "in attesa di una risposta": CQ (ripetizione illimitata) oppure
+  // REPLY/REPORT/ACK di un QSO gia' avviato (ripetizione limitata, vedi
+  // kMaxRetries e la nota li' accanto).
+  if (s_qso.state != QSO_TX_CQ && s_qso.retries >= kMaxRetries) {
+    autoAbandon();
+    return;
+  }
+
+  char text[40];
+  if (!currentMessageText(text, sizeof(text))) return;
+  if (txEnabled_ && send(text)) {
+    s_lastAutoTxSlot = slot;
+    s_qso.retries++;
+  }
 }
 
 }  // namespace ft8eng
