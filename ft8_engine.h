@@ -499,9 +499,9 @@ static bool send(const char* text) {
   // percorso audio DIGITALE pronto, send() fallisce subito, PRIMA di toccare
   // il PTT: meglio un "non posso trasmettere" chiaro che accendere il TX per
   // 12,6s senza una modulazione vera dietro (TX sprecato, e in aria solo una
-  // portante/rumore invece di FT8). Oggi: 705 in WiFi -> rete (UDP), QMX con
-  // interfaccia audio USB trovata -> USB; il 705 via USB resta senza
-  // percorso (vedi radio_link.h/ft8_tx_audio.h per i dettagli).
+  // portante/rumore invece di FT8). Oggi: 705 in WiFi -> rete (UDP); QMX e
+  // 705 via USB, se trovano la loro interfaccia audio USB, -> USB (percorso
+  // generico RadioLink::usbAudioTx*(), vedi radio_link.h/ft8_tx_audio.h).
   bool viaNetwork = s_radio->usesNetworkAudioTx();
   bool viaUsb     = !viaNetwork && s_radio->usesUsbAudioTx();  // una radio usa un solo percorso alla volta
   if (!viaNetwork && !viaUsb) {
@@ -513,12 +513,12 @@ static bool send(const char* text) {
   // dell'audio. *** DA VERIFICARE ***: quanto margine serve davvero dipende
   // dalla radio (705 via CI-V, QMX via CAT seriale) e non e' misurabile
   // senza hardware; per ora nessun ritardo esplicito e' inserito fra
-  // setPtt(true) e playIcomNetwork()/playQmxUsb().
+  // setPtt(true) e playIcomNetwork()/playUsbAudio().
   if (!s_radio->setPtt(true)) {
     return false;  // radio non supporta/non accetta il PTT via CAT
   }
 
-  bool started = viaNetwork ? ft8tx::playIcomNetwork() : ft8tx::playQmxUsb();
+  bool started = viaNetwork ? ft8tx::playIcomNetwork() : ft8tx::playUsbAudio(s_radio);
   if (!started) {
     s_radio->setPtt(false);  // rollback: non lasciare il PTT alzato a vuoto
     return false;

@@ -99,6 +99,15 @@ public:
   // gia' usata per iqAvailable() piu' sotto).
   bool usesUsbAudioTx() const override { return qmx::audioTxAvailable(); }
 
+  // Le quattro funzioni del percorso USB generico (radio_link.h) - qui si
+  // limitano ad avvolgere qmx::, stessa API gia' usata da ft8_tx_audio.h
+  // prima di questo refactoring (02/12/2026, introdotto per riusare lo
+  // stesso percorso anche per il 705 via USB - vedi radio_icom705_link.h).
+  bool usbAudioTxStart() override { qmx::setAudioTx(true); return true; }
+  int  usbAudioTxPush(const int16_t* pcm, int n) override { return qmx::queueAudioPcm(pcm, n); }
+  int  usbAudioTxQueued() const override { return qmx::audioTxQueuedSamples(); }
+  void usbAudioTxStop() override { qmx::setAudioTx(false); }
+
   // Il parsing CAT avviene nel task USB dedicato (qmx.h), non serve
   // svuotare nessuna coda qui - a differenza di Icom705Link::update(),
   // che legge i frame CI-V dalla coda icom705::recvCiv(). Qui si rileva

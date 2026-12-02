@@ -84,12 +84,25 @@ public:
   virtual bool usesNetworkAudioTx() const { return false; }
 
   // FT8Tab5 (02/12/2026): true se l'audio TX per questa radio va mandato via
-  // USB (qmx::queueAudioPcm(), vedi ft8_tx_audio.h/qmx.h blocco "Audio USB
-  // (TX)") - l'altra meta' della stessa richiesta dell'utente sopra. Oggi
-  // solo QmxLink quando trova l'interfaccia audio USB (vedi
-  // radio_qmx_link.h). Il 705 via USB resta fuori: quella modalita' espone
-  // solo CI-V, nessuna classe audio USB in questo progetto (vedi
-  // radio_icom705.h) - niente percorso digitale per ora, send() rifiuta di
-  // trasmettere (vedi ft8_engine.h). Default false.
+  // USB - l'altra meta' della stessa richiesta dell'utente sopra. Oggi
+  // QmxLink (trovata l'interfaccia audio USB, vedi radio_qmx_link.h) e
+  // Icom705Link in modo USB (trovata l'interfaccia audio USB del 705, vedi
+  // radio_icom705_link.h). Default false.
   virtual bool usesUsbAudioTx() const { return false; }
+
+  // FT8Tab5 (02/12/2026): le quattro funzioni sotto sono il percorso USB
+  // generico per l'audio TX - ft8_tx_audio.h le chiama SOLO quando
+  // usesUsbAudioTx() sopra e' vero, senza sapere quale radio concreta ha
+  // dietro (QMX o 705 via USB usano moduli USB host completamente diversi,
+  // qmx.h e radio_icom705.h). Ogni sottoclasse avvolge il proprio modulo:
+  // QmxLink -> qmx::setAudioTx()/queueAudioPcm()/audioTxQueuedSamples(),
+  // Icom705Link -> icom705::setUsbAudioTx()/sendAudioPcmUsb()/
+  // usbAudioTxQueuedSamples(). Default: nessuna di queste fa nulla
+  // (usbAudioTxStart() ritorna false), coerente con usesUsbAudioTx()
+  // default false - ft8_tx_audio.h non le chiama nemmeno in quel caso, ma
+  // il default resta innocuo.
+  virtual bool usbAudioTxStart() { return false; }
+  virtual int  usbAudioTxPush(const int16_t* /*pcm*/, int /*n*/) { return 0; }
+  virtual int  usbAudioTxQueued() const { return 0; }
+  virtual void usbAudioTxStop() {}
 };

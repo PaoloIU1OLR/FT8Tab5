@@ -17,24 +17,21 @@
 //    ft8_audio_source.h) - playIcomNetwork()/serviceNetwork() sotto. Formato
 //    pacchetti confermato da due fonti indipendenti (vedi radio_icom705.h),
 //    ma mai provato in aria.
-//  - QMX via USB (stesso protocollo CAT per il RedCorner/uSDX+, ma la sua
-//    interfaccia audio USB potrebbe mancare - vedi usesUsbAudioTx()):
-//    qmx::queueAudioPcm() (qmx.h, blocco "Audio USB (TX)") accoda i campioni
-//    in un ring buffer, drenato dallo stream isocrono USB OUT dentro il task
-//    USB dedicato - playQmxUsb()/serviceQmxUsb() sotto. Aggiunto 02/12/2026:
-//    endpoint OUT scoperto con la stessa scansione descrittori gia'
-//    verificata per l'IN (vedi usbFindAudioOut() in qmx.h), ma mai provato su
-//    hardware vero - fiducia molto piu' bassa del percorso IN, che invece e'
-//    gia' confermato funzionante (pannello Spettro QMX).
-//  - 705 via USB: resta senza percorso audio. Quella modalita' espone solo
-//    CI-V (radio_icom705.h), nessuna classe audio USB aperta in questo
-//    progetto - servirebbe la scheda audio USB standard del 705 (confermata
-//    nel suo manuale), mai esplorata qui. Nessun piano per questo caso
-//    finche' non emerge un bisogno reale (il 705 ha gia' il WiFi, che
-//    funziona).
-// In tutti i casi dove manca un percorso digitale pronto (oggi solo 705 via
-// USB), ft8_engine.h::send() RIFIUTA di trasmettere invece di accendere il
-// PTT a vuoto (niente modulazione vera dietro).
+//  - QMX via USB e 705 via USB: percorso USB GENERICO (playUsbAudio()/
+//    serviceUsbAudio() sotto, aggiunto 02/12/2026), che non sa quale radio
+//    concreta ha dietro - passa semplicemente per RadioLink::
+//    usbAudioTxStart()/usbAudioTxPush()/usbAudioTxQueued()/usbAudioTxStop()
+//    (radio_link.h), implementate da QmxLink (qmx.h) e da Icom705Link
+//    (radio_icom705.h) avvolgendo ciascuna il proprio motore USB. Entrambi i
+//    motori usano la stessa tecnica di scansione descrittori (endpoint
+//    isocrono di classe Audio nel config descriptor), ma NESSUNO dei due e'
+//    mai stato provato su hardware vero - fiducia molto piu' bassa del
+//    percorso di rete sopra e, per la QMX, anche piu' bassa del suo stesso
+//    endpoint IN (gia' confermato funzionante per il pannello Spettro).
+// In tutti i casi dove manca un percorso digitale pronto (oggi es. RedCorner/
+// uSDX+ senza interfaccia audio USB), ft8_engine.h::send() RIFIUTA di
+// trasmettere invece di accendere il PTT a vuoto (niente modulazione vera
+// dietro).
 //
 // synth_gfsk() qui sotto e' PORTATA (non riscritta) da demo/gen_ft8.c del
 // repository kgoba/ft8_lib (MIT, Karlis Goba) - e' il generatore di
@@ -58,7 +55,7 @@
 #include <math.h>
 #include <esp_heap_caps.h>
 #include "radio_icom705.h"
-#include "qmx.h"
+#include "radio_link.h"
 extern "C" {
   #include "src/ft8/constants.h"
   #include "src/ft8/encode.h"
@@ -170,7 +167,7 @@ static bool prepare(const uint8_t *tones79) {
 // ripetere la scelta ad ogni verifica. Niente piu' cavo/uscita audio, vedi
 // nota in testa al file.
 // ---------------------------------------------------------------------------
-enum Sink { SINK_NONE = 0, SINK_ICOM_NET = 1, SINK_QMX_USB = 2 };
+enum Sink { SINK_NONE = 0, SINK_ICOM_NET = 1, SINK_USB_RADIO = 2 };
 static Sink s_sink = SINK_NONE;
 
 // --- 705 in WiFi: via rete (UDP) -------------------------------------------
@@ -204,42 +201,48 @@ static void serviceNetwork() {
   s_netSent += toSend;
 }
 
-// --- QMX via USB: ring buffer verso lo stream isocrono OUT ------------------
-// Qui non serve un ritmo manuale a orologio come per la rete: il ring buffer
-// di qmx.h e' drenato dalle sottomissioni isocrone reali (il loro tempo lo
-// detta l'hardware USB, non noi) - serviceQmxUsb() si limita a tenerlo pieno
-// il piu' possibile, ogni giro di loop(). isPlaying() resta vera finche' il
-// PCM non e' stato tutto accodato E il ring si e' svuotato (altrimenti si
-// rischia di togliere il PTT mentre l'ultimo pezzetto e' ancora in volo).
-static int s_usbSent = 0;
+// --- QMX o 705, via USB: ring buffer verso lo stream isocrono OUT -----------
+// Generico apposta (RadioLink::usbAudioTx*(), vedi radio_link.h): non sa se
+// dietro c'e' la QMX (qmx.h) o il 705 via USB (radio_icom705.h), due motori
+// USB host completamente indipendenti con la stessa forma di API. Qui non
+// serve un ritmo manuale a orologio come per la rete: il ring buffer della
+// radio e' drenato dalle sottomissioni isocrone reali (il loro tempo lo
+// detta l'hardware USB, non noi) - serviceUsbAudio() si limita a tenerlo
+// pieno il piu' possibile, ogni giro di loop(). isPlaying() resta vera
+// finche' il PCM non e' stato tutto accodato E il ring si e' svuotato
+// (altrimenti si rischia di togliere il PTT mentre l'ultimo pezzetto e'
+// ancora in volo).
+static RadioLink* s_usbRadio = nullptr;
+static int        s_usbSent = 0;
 
-static bool playQmxUsb() {
+static bool playUsbAudio(RadioLink* radio) {
   if (!s_pcm || s_pcmLen <= 0) return false;
-  if (!qmx::audioTxAvailable()) return false;  // interfaccia audio USB non trovata su questo dispositivo
-  qmx::setAudioTx(true);
-  s_sink = SINK_QMX_USB;
+  if (!radio || !radio->usbAudioTxStart()) return false;  // interfaccia audio USB non trovata su questa radio
+  s_usbRadio = radio;
+  s_sink = SINK_USB_RADIO;
   s_usbSent = 0;
   return true;
 }
 
-static void serviceQmxUsb() {
-  if (s_sink != SINK_QMX_USB) return;
+static void serviceUsbAudio() {
+  if (s_sink != SINK_USB_RADIO || !s_usbRadio) return;
   if (s_usbSent >= s_pcmLen) return;
-  s_usbSent += qmx::queueAudioPcm(s_pcm + s_usbSent, s_pcmLen - s_usbSent);
+  s_usbSent += s_usbRadio->usbAudioTxPush(s_pcm + s_usbSent, s_pcmLen - s_usbSent);
 }
 
 static bool isPlaying() {
   if (s_sink == SINK_ICOM_NET) { serviceNetwork(); return s_netSent < s_pcmLen; }
-  if (s_sink == SINK_QMX_USB) {
-    serviceQmxUsb();
-    return s_usbSent < s_pcmLen || qmx::audioTxQueuedSamples() > 0;
+  if (s_sink == SINK_USB_RADIO) {
+    serviceUsbAudio();
+    return s_usbSent < s_pcmLen || (s_usbRadio && s_usbRadio->usbAudioTxQueued() > 0);
   }
   return false;
 }
 
 static void stop() {
-  if (s_sink == SINK_QMX_USB) qmx::setAudioTx(false);
+  if (s_sink == SINK_USB_RADIO && s_usbRadio) s_usbRadio->usbAudioTxStop();
   s_sink = SINK_NONE;
+  s_usbRadio = nullptr;
 }
 
 } // namespace ft8tx

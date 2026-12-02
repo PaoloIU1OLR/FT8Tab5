@@ -76,8 +76,11 @@ class FT8Panel : public Panel {
     ft8eng::qsoReset(myCall_, myGrid_);
     selected_ = -1;
 
-    // Avvio sorgente audio: oggi solo il 705 via WiFi fornisce PCM reale (vedi
-    // ft8_audio_source.h). Se la radio attiva e' il QMX, il pannello resta
+    // Avvio sorgente audio: icomStart() registra solo un callback
+    // (icom705::setAudioSink()), e' transport-agnostico - funziona sia in
+    // WiFi (sessione UDP, confermata su hardware) sia via USB (interfaccia
+    // audio USB del 705, aggiunta 02/12/2026, mai provata su hardware vero -
+    // vedi radio_icom705.h). Se la radio attiva e' il QMX, il pannello resta
     // utilizzabile (si vede la UI, si puo' comunque provare a trasmettere)
     // ma non decodifichera' mai nulla in RX - lo segnaliamo in draw().
     if (cfg_.radioType == 0 /* IC-705 */) {

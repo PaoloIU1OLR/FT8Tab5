@@ -188,10 +188,20 @@ public:
   // Rete, non solo AP come usesOwnWifiNetwork() sopra - li' il distinguo
   // serve a WifiMgr per sapere se puo' toccare il WiFi, qui serve solo
   // sapere se la sessione audio di rete del 705 c'e' o no, e c'e' in
-  // entrambi i modi WiFi). In MODE_USB resta false: quella modalita' oggi fa
-  // solo CI-V (vedi radio_icom705.h), l'audio USB per il 705 non e'
-  // implementato - vedi ft8_tx_audio.h.
+  // entrambi i modi WiFi). In MODE_USB resta false: li' l'audio passa dal
+  // percorso USB sotto, non dalla rete.
   bool usesNetworkAudioTx() const override { return icom705::mode() != icom705::MODE_USB; }
+
+  // FT8Tab5 (02/12/2026): audio TX via USB (vedi blocco "Audio USB (RX+TX)"
+  // in radio_icom705.h) - vero solo in MODE_USB E se l'interfaccia audio USB
+  // del 705 e' stata trovata (mai provata su hardware vero, vedi commenti
+  // dettagliati li'). Le quattro funzioni sotto avvolgono icom705::, stessa
+  // API generica gia' usata da QmxLink (radio_qmx_link.h) per la QMX.
+  bool usesUsbAudioTx() const override { return icom705::mode() == icom705::MODE_USB && icom705::usbAudioTxAvailable(); }
+  bool usbAudioTxStart() override { icom705::setUsbAudioTx(true); return true; }
+  int  usbAudioTxPush(const int16_t* pcm, int n) override { return icom705::sendAudioPcmUsb(pcm, n); }
+  int  usbAudioTxQueued() const override { return icom705::usbAudioTxQueuedSamples(); }
+  void usbAudioTxStop() override { icom705::setUsbAudioTx(false); }
   bool recentActivity() const override { return icom705::recentActivity(); }
   double frequencyHz() const override { return freqHz_; }
   String modeName() const override { return modeName_; }   // v2.1x

@@ -907,9 +907,231 @@ static bool usbFindCdc(const usb_config_desc_t* cfg) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+//  Audio USB (RX+TX) - FT8Tab5 (02/12/2026), su richiesta esplicita
+//  dell'utente: anche il 705 via USB deve poter fare FT8 in RX e TX, sulla
+//  stessa connessione USB gia' usata per il CI-V, senza nessun cavo audio
+//  esterno.
+//
+//  Il 705 via USB espone REALMENTE una scheda audio USB standard (classe
+//  Audio 0x01), non solo porte seriali: lo conferma Icom stessa (le guide
+//  WSJT-X per IC-705/IC-7300/IC-9700 fanno scegliere una "USB Audio CODEC"
+//  nel pannello Audio quando la radio e' collegata via USB, verificato
+//  cercando "IC-705 USB Audio CODEC WSJT-X" il 02/12/2026) - a differenza
+//  del CI-V pero', questa interfaccia non era mai stata aperta da questo
+//  progetto.
+//
+//  usbFindAudioEp() sotto scansiona lo STESSO config descriptor gia' letto
+//  da usbFindCdc() (interfacce aggiuntive, oltre a quelle CDC) cercando un
+//  endpoint isocrono Audio nella direzione richiesta - stessa tecnica di
+//  scansione gia' verificata in qmx.h per il flusso I/Q del pannello
+//  Spettro QMX. Un passo in piu' di cautela rispetto a qmx.h pero': qui si
+//  legge ANCHE il descrittore "Format Type I" (classe 0x24, sottotipo 0x02)
+//  associato a ciascuna interfaccia/alt-setting, per sapere DAVVERO quanti
+//  canali e che risoluzione usa quell'endpoint (bNrChannels/bSubframeSize,
+//  letti dal descrittore standard USB Audio Class 1.0) invece di
+//  indovinarli - in qmx.h quel descrittore non era stato ancora letto, si
+//  era assunto 16 bit (li' l'endpoint IN era gia' confermato su hardware
+//  reale, qui invece non lo e'). Se il 705 usa stereo, in RX si tiene solo
+//  il primo canale (sinistro) assumendo che l'audio demodulato sia
+//  duplicato su entrambi (schema comune nei codec USB dei ricetrasmettitori
+//  - *** DA VERIFICARE ***); in TX lo stesso campione mono viene duplicato
+//  su tutti i canali scoperti.
+//
+//  *** DA VERIFICARE AL PRIMO COLLEGAMENTO VERO ***: nessuna parte di
+//  questo blocco (ne' IN ne' OUT) e' mai stata provata su un 705 reale. Se
+//  RX/TX non funzionano o il parsing da' risultati assurdi, il modo piu'
+//  veloce per capire cosa c'e' davvero e' loggare qui il config descriptor
+//  grezzo, non indovinare altri valori.
+// ---------------------------------------------------------------------------
+static volatile bool g_usbAudioInAvail      = false;  // interfaccia IN trovata (usbFindAudioEp)
+static volatile bool g_usbAudioInEnabled    = false;  // stream isocrono IN davvero in volo
+static volatile bool g_usbAudioOutAvail     = false;  // interfaccia OUT trovata
+static volatile bool g_usbAudioOutRequested = false;  // ft8_tx_audio.h vuole trasmettere ora
+static volatile bool g_usbAudioOutEnabled   = false;  // stream isocrono OUT davvero in volo
+
+static uint8_t  s_aInIntf = 0, s_aInAlt = 0, s_aInEp = 0;
+static uint16_t s_aInMps  = 0;
+static uint8_t  s_aInChannels = 1, s_aInSubframe = 2;    // default prudente: mono 16 bit
+static bool     s_aInClaimed = false;
+static const int AIN_XFERS = 3, AIN_PKTS = 4;
+static usb_transfer_t *s_aInXfer[AIN_XFERS] = {nullptr, nullptr, nullptr};
+
+static uint8_t  s_aOutIntf = 0, s_aOutAlt = 0, s_aOutEp = 0;
+static uint16_t s_aOutMps  = 0;
+static uint8_t  s_aOutChannels = 1, s_aOutSubframe = 2;
+static bool     s_aOutClaimed = false;
+static const int AOUT_XFERS = 3, AOUT_PKTS = 4;
+static usb_transfer_t *s_aOutXfer[AOUT_XFERS] = {nullptr, nullptr, nullptr};
+
+// Ring buffer PCM 16 bit mono per il TX - un solo produttore (sendAudioPcmUsb(),
+// chiamata da fuori del task USB tramite Icom705Link) e un solo consumatore
+// (audioOutXferDone(), dentro il task USB), stessa disciplina "niente mutex,
+// campi separati" gia' usata altrove in questo file/in qmx.h.
+static const int AOUT_RING_SAMPLES = 4800;   // 100ms a 48kHz
+static int16_t  s_aOutRing[AOUT_RING_SAMPLES];
+static volatile int s_aOutRingHead = 0, s_aOutRingTail = 0, s_aOutRingCount = 0;
+
+// Scansione comune IN/OUT: cerca un endpoint isocrono di classe Audio nella
+// direzione richiesta (wantIn), leggendo anche l'ultimo descrittore Format
+// Type I incontrato nella stessa interfaccia/alt-setting (vedi nota sopra).
+static bool usbFindAudioEp(const usb_config_desc_t* cfg, bool wantIn,
+                            uint8_t* outIntf, uint8_t* outAlt, uint8_t* outEp,
+                            uint16_t* outMps, uint8_t* outCh, uint8_t* outSub) {
+    const uint8_t* p = (const uint8_t*)cfg; int total = cfg->wTotalLength;
+    int curIntf = -1, curAlt = -1, curClass = -1;
+    uint8_t curCh = 1, curSub = 2;
+    uint8_t bestIntf = 0, bestAlt = 0, bestEp = 0, bestCh = 1, bestSub = 2;
+    uint16_t bestMps = 0;
+    for (int off = 0; off + 2 <= total; off += p[off]) {
+        uint8_t len = p[off], type = p[off + 1]; if (len < 2) break;
+        if (type == 0x04 && off + 9 <= total) {
+            curIntf = p[off + 2]; curAlt = p[off + 3]; curClass = p[off + 5];
+            curCh = 1; curSub = 2;   // reset: un Format Type nuovo va letto per questo alt-setting
+        } else if (type == 0x24 && curClass == 0x01 /* AUDIO */ && off + 6 <= total && p[off + 2] == 0x02 /* FORMAT_TYPE */) {
+            curCh  = p[off + 4];     // bNrChannels
+            curSub = p[off + 5];     // bSubframeSize (byte per campione)
+        } else if (type == 0x05 && off + 7 <= total && curClass == 0x01 /* AUDIO */) {
+            uint8_t addr = p[off + 2], attr = p[off + 3] & 0x03;
+            uint16_t m = p[off + 4] | (p[off + 5] << 8);
+            bool isIn = (addr & 0x80) != 0;
+            if (attr == 0x01 && isIn == wantIn && m > bestMps) {
+                bestIntf = (uint8_t) curIntf; bestAlt = (uint8_t) curAlt; bestEp = addr; bestMps = m;
+                bestCh = curCh; bestSub = curSub;
+            }
+        }
+    }
+    if (bestMps == 0) return false;
+    *outIntf = bestIntf; *outAlt = bestAlt; *outEp = bestEp; *outMps = bestMps;
+    *outCh = bestCh ? bestCh : 1; *outSub = bestSub ? bestSub : 2;
+    return true;
+}
+
+static bool usbFindAudioIn(const usb_config_desc_t* cfg) {
+    return usbFindAudioEp(cfg, true, &s_aInIntf, &s_aInAlt, &s_aInEp, &s_aInMps, &s_aInChannels, &s_aInSubframe);
+}
+static bool usbFindAudioOut(const usb_config_desc_t* cfg) {
+    return usbFindAudioEp(cfg, false, &s_aOutIntf, &s_aOutAlt, &s_aOutEp, &s_aOutMps, &s_aOutChannels, &s_aOutSubframe);
+}
+
+// RX: stesso g_audioSink gia' usato dal percorso di rete (handleAudioRx()
+// sopra) - ft8_audio_source.h non sa nemmeno se l'audio arriva da UDP o da
+// qui, funziona gia' senza modifiche (icomStart() si limita a registrare il
+// callback, e' transport-agnostico).
+static void audioInXferDone(usb_transfer_t *t) {
+    if (g_usbAudioInEnabled && t->status == USB_TRANSFER_STATUS_COMPLETED && g_audioSink) {
+        int frameBytes = s_aInChannels * s_aInSubframe;
+        if (frameBytes >= 2) {
+            static int16_t pcm[960];
+            for (int k = 0; k < t->num_isoc_packets; k++) {
+                int n = t->isoc_packet_desc[k].actual_num_bytes;
+                if (n <= 0) continue;
+                uint8_t *d = t->data_buffer + k * s_aInMps;
+                int frames = n / frameBytes;
+                int ns = 0;
+                for (int i = 0; i < frames && ns < 960; i++) {
+                    const uint8_t* f = d + i * frameBytes;
+                    // Solo il primo canale (sinistro) - vedi nota *** DA VERIFICARE *** sopra.
+                    int16_t v = s_aInSubframe >= 2 ? (int16_t) (f[0] | (f[1] << 8)) : (int16_t) ((int8_t) f[0] << 8);
+                    pcm[ns++] = v;
+                }
+                if (ns > 0) g_audioSink(pcm, ns);
+            }
+        }
+    }
+    if (g_usbAudioInEnabled && t->status != USB_TRANSFER_STATUS_NO_DEVICE && t->status != USB_TRANSFER_STATUS_CANCELED) {
+        t->num_bytes = s_aInMps * AIN_PKTS;
+        for (int k = 0; k < AIN_PKTS; k++) t->isoc_packet_desc[k].num_bytes = s_aInMps;
+        usb_host_transfer_submit(t);
+    }
+}
+
+static bool audioInStart() {
+    if (!s_usbDev || !s_usbClient || !g_usbAudioInAvail) return false;
+    if (!s_aInClaimed) {
+        if (usb_host_interface_claim(s_usbClient, s_usbDev, s_aInIntf, s_aInAlt) != ESP_OK) return false;
+        s_aInClaimed = true;
+    }
+    for (int i = 0; i < AIN_XFERS; i++) {
+        if (!s_aInXfer[i]) {
+            if (usb_host_transfer_alloc(s_aInMps * AIN_PKTS, AIN_PKTS, &s_aInXfer[i]) != ESP_OK) return false;
+        }
+        usb_transfer_t* t = s_aInXfer[i];
+        t->device_handle = s_usbDev;
+        t->bEndpointAddress = s_aInEp;
+        t->callback = audioInXferDone;
+        t->num_bytes = s_aInMps * AIN_PKTS;
+        for (int k = 0; k < AIN_PKTS; k++) t->isoc_packet_desc[k].num_bytes = s_aInMps;
+        g_usbAudioInEnabled = true;   // va messo a true PRIMA di submit: il callback lo controlla
+        if (usb_host_transfer_submit(t) != ESP_OK) { g_usbAudioInEnabled = false; return false; }
+    }
+    return true;
+}
+static void audioInStop() { g_usbAudioInEnabled = false; }
+
+// TX: pesca dal ring buffer, completa con silenzio se si svuota (lo stream
+// isocrono OUT va tenuto vivo comunque) - stessa logica di qmx.h::outXferDone().
+static void audioOutXferDone(usb_transfer_t *t) {
+    if (g_usbAudioOutEnabled && t->status != USB_TRANSFER_STATUS_NO_DEVICE && t->status != USB_TRANSFER_STATUS_CANCELED) {
+        int frameBytes = s_aOutChannels * s_aOutSubframe;
+        if (frameBytes < 2) frameBytes = 2;
+        uint8_t* d = t->data_buffer;
+        for (int k = 0; k < AOUT_PKTS; k++) {
+            int wantFrames = s_aOutMps / frameBytes;
+            uint8_t* pk = d + k * s_aOutMps;
+            int i = 0;
+            for (; i < wantFrames && s_aOutRingCount > 0; i++) {
+                int16_t v = s_aOutRing[s_aOutRingTail];
+                s_aOutRingTail = (s_aOutRingTail + 1) % AOUT_RING_SAMPLES;
+                s_aOutRingCount--;
+                uint8_t* f = pk + i * frameBytes;
+                for (int c = 0; c < s_aOutChannels; c++) {   // stesso campione duplicato su ogni canale
+                    f[c * s_aOutSubframe + 0] = (uint8_t) (v & 0xFF);
+                    if (s_aOutSubframe >= 2) f[c * s_aOutSubframe + 1] = (uint8_t) ((v >> 8) & 0xFF);
+                }
+            }
+            for (; i < wantFrames; i++) memset(pk + i * frameBytes, 0, frameBytes);  // silenzio di riempimento
+            t->isoc_packet_desc[k].num_bytes = s_aOutMps;
+        }
+        t->num_bytes = s_aOutMps * AOUT_PKTS;
+        usb_host_transfer_submit(t);
+    }
+}
+
+static bool audioOutStart() {
+    if (!s_usbDev || !s_usbClient || !g_usbAudioOutAvail) return false;
+    if (!s_aOutClaimed) {
+        if (usb_host_interface_claim(s_usbClient, s_usbDev, s_aOutIntf, s_aOutAlt) != ESP_OK) return false;
+        s_aOutClaimed = true;
+    }
+    s_aOutRingHead = s_aOutRingTail = s_aOutRingCount = 0;
+    for (int i = 0; i < AOUT_XFERS; i++) {
+        if (!s_aOutXfer[i]) {
+            if (usb_host_transfer_alloc(s_aOutMps * AOUT_PKTS, AOUT_PKTS, &s_aOutXfer[i]) != ESP_OK) return false;
+        }
+        usb_transfer_t* t = s_aOutXfer[i];
+        t->device_handle = s_usbDev;
+        t->bEndpointAddress = s_aOutEp;
+        t->callback = audioOutXferDone;
+        t->num_bytes = s_aOutMps * AOUT_PKTS;
+        memset(t->data_buffer, 0, s_aOutMps * AOUT_PKTS);   // primo giro: silenzio
+        for (int k = 0; k < AOUT_PKTS; k++) t->isoc_packet_desc[k].num_bytes = s_aOutMps;
+        g_usbAudioOutEnabled = true;
+        if (usb_host_transfer_submit(t) != ESP_OK) { g_usbAudioOutEnabled = false; return false; }
+    }
+    return true;
+}
+static void audioOutStop() { g_usbAudioOutEnabled = false; }
+
 static void usbCloseDevice() {
     if (s_usbIn) { usb_host_endpoint_halt(s_usbDev, s_usbEpIn); usb_host_endpoint_flush(s_usbDev, s_usbEpIn); usb_host_endpoint_clear(s_usbDev, s_usbEpIn); }
     for (int i = 0; i < 20; i++) usb_host_client_handle_events(s_usbClient, pdMS_TO_TICKS(5));
+    if (s_aInClaimed && s_usbDev) { usb_host_interface_release(s_usbClient, s_usbDev, s_aInIntf); s_aInClaimed = false; }
+    for (int i = 0; i < AIN_XFERS; i++) if (s_aInXfer[i]) { usb_host_transfer_free(s_aInXfer[i]); s_aInXfer[i] = nullptr; }
+    g_usbAudioInEnabled = false; g_usbAudioInAvail = false;
+    if (s_aOutClaimed && s_usbDev) { usb_host_interface_release(s_usbClient, s_usbDev, s_aOutIntf); s_aOutClaimed = false; }
+    for (int i = 0; i < AOUT_XFERS; i++) if (s_aOutXfer[i]) { usb_host_transfer_free(s_aOutXfer[i]); s_aOutXfer[i] = nullptr; }
+    g_usbAudioOutEnabled = false; g_usbAudioOutRequested = false; g_usbAudioOutAvail = false;
     if (s_usbDev) {
         usb_host_interface_release(s_usbClient, s_usbDev, s_usbIntfData);
         usb_host_device_close(s_usbClient, s_usbDev);
@@ -962,6 +1184,11 @@ static void usbTask(void*) {
                 s_usbDev = h;
                 if (dd->idVendor == 0x0C26) strcpy(g_radioName, dd->idProduct == 0x0036 ? "IC-705" : "Icom");
                 else strcpy(g_radioName, "USB");
+                // Stessa scansione, interfaccia Audio invece di CDC - vedi blocco
+                // "Audio USB (RX+TX)" sopra per il livello di fiducia (mai provato
+                // su hardware vero, a differenza del CI-V appena trovato sopra).
+                g_usbAudioInAvail = usbFindAudioIn(cd);
+                g_usbAudioOutAvail = usbFindAudioOut(cd);
                 ok = true;
             } else usb_host_device_close(s_usbClient, h);
         }
@@ -996,9 +1223,20 @@ static void usbTask(void*) {
     }
     if (!ok) { fail(E_USB_SETUP); usbCloseDevice(); usb_host_client_deregister(s_usbClient); s_usbClient = nullptr; g_task = nullptr; vTaskDelete(nullptr); return; }
 
+    // RX audio: se l'interfaccia e' stata trovata, la si avvia subito e resta
+    // sempre accesa finche' la radio e' collegata - stesso comportamento del
+    // percorso di rete, dove la sessione audio viene negoziata una volta sola
+    // durante l'"Open" e non ha un interruttore separato (a differenza del TX,
+    // che invece va attivato solo durante una vera trasmissione, vedi
+    // g_usbAudioOutRequested nel loop sotto).
+    if (g_usbAudioInAvail) audioInStart();
+
     g_state = ST_READY;
     while (!g_stop && !s_usbGone) {
         usb_host_client_handle_events(s_usbClient, pdMS_TO_TICKS(5));
+        if (g_usbAudioOutRequested != g_usbAudioOutEnabled) {
+            if (g_usbAudioOutRequested) audioOutStart(); else audioOutStop();
+        }
         uint8_t m[1 + CIV_MAX];
         if (!s_usbOutBusy && xQueueReceive(g_txq, m, 0) == pdTRUE) {
             memcpy(s_usbOut->data_buffer, m + 1, m[0]);
@@ -1134,6 +1372,8 @@ static bool start(const Config& c) {
     if (c.mode == MODE_USB) {                                       // via cavo: niente WiFi, niente login
         xQueueReset(g_txq);
         xQueueReset(g_rxq);
+        g_usbAudioInAvail = false; g_usbAudioInEnabled = false;
+        g_usbAudioOutAvail = false; g_usbAudioOutRequested = false; g_usbAudioOutEnabled = false;
         g_state = ST_WIFI;
         if (xTaskCreatePinnedToCore(usbTask, "ic705usb", 6144, nullptr, 2, &g_task, 1) != pdPASS) { g_task = nullptr; fail(E_USB_INSTALL); return false; }
         return true;
@@ -1154,6 +1394,32 @@ static void stop() { g_stop = true; }
 static void setAudioSink(AudioSink f) { g_audioSink = f; }
 static bool audioReady() { return g_audReady; }
 static void setAppName(const char* n) { g_appName = n; }
+
+// API Audio USB (FT8Tab5, 02/12/2026) - vedi blocco "Audio USB (RX+TX)" piu'
+// sopra per i limiti noti (mai provato su hardware vero). L'RX non ha
+// bisogno di API dedicata: usa lo stesso setAudioSink() di sempre. Il TX
+// usa nomi diversi da audioTxReady()/sendAudioPcm() (il percorso di rete
+// qui sopra) apposta, per non confonderli: sono due motori indipendenti,
+// scelti da Icom705Link in base a mode() (vedi radio_icom705_link.h).
+static bool usbAudioRxAvailable() { return g_usbAudioInAvail; }
+static bool usbAudioTxAvailable() { return g_usbAudioOutAvail; }
+
+static void setUsbAudioTx(bool on) {
+    if (!on) { s_aOutRingHead = s_aOutRingTail = s_aOutRingCount = 0; }
+    g_usbAudioOutRequested = on;
+}
+static int sendAudioPcmUsb(const int16_t* pcm, int nSamples) {
+    int queued = 0;
+    for (int i = 0; i < nSamples; i++) {
+        if (s_aOutRingCount >= AOUT_RING_SAMPLES) break;
+        s_aOutRing[s_aOutRingHead] = pcm[i];
+        s_aOutRingHead = (s_aOutRingHead + 1) % AOUT_RING_SAMPLES;
+        s_aOutRingCount++;
+        queued++;
+    }
+    return queued;
+}
+static int usbAudioTxQueuedSamples() { return s_aOutRingCount; }
 
 static bool ready() { return g_state == ST_READY; }
 

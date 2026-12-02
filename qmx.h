@@ -765,7 +765,9 @@ static void setAudioTx(bool on) {
 
 // Accoda campioni PCM 16 bit mono nel ring buffer - non bloccante, scarta
 // l'eccesso se il ring e' pieno (non dovrebbe succedere se il chiamante
-// rispetta la cadenza di loop(), vedi ft8_tx_audio.h::serviceQmxUsb()).
+// rispetta la cadenza di loop(), vedi ft8_tx_audio.h::serviceUsbAudio() -
+// 02/12/2026: la QMX passa oggi per quel percorso generico via RadioLink,
+// vedi radio_qmx_link.h).
 // Ritorna quanti campioni sono stati davvero accodati.
 static int queueAudioPcm(const int16_t* pcm, int nSamples) {
     int queued = 0;
