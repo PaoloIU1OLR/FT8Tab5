@@ -191,7 +191,7 @@ class FT8Panel : public Panel {
       bool cur = ((int) ft8eng::getMode() == i);
       UI::pill(c, modePill_[i].x, modePill_[i].y, kModeLabel[i], cur ? UI::Pill::OK : UI::Pill::NEUTRAL);
     }
-    y = rxPill_.y + 32 + 10;
+    y = rxPill_.y + rxPill_.h + 10;  // 02/12/2026: rxPill_.h ora e' Theme::TOUCH_MIN (vedi layoutToggles()), non piu' 32 fisso
 
     // --- riga di stato QSO (ruolo/corrispondente/tentativi/log) ----------
     {
@@ -378,13 +378,20 @@ class FT8Panel : public Panel {
     togglesY_ = topY;
     const int M = 16;
     const int gap = 10;
-    const int h = 32;
+    // 02/12/2026: era h=32 (meta' di Theme::TOUCH_MIN=64, la soglia minima
+    // dichiarata altrove nel progetto per un tocco comodo col dito, vedi
+    // footerH_) - troppo basso per premerli con affidabilita' su schermo
+    // reale, probabile causa di "non c'e' un tasto... o se c'e' non si
+    // riesce a premere" segnalato dall'utente (insieme al bug vero e proprio
+    // di icomStart()/running, vedi ft8_audio_source.h). Area di tocco ora
+    // allineata a TOUCH_MIN come il resto della suite.
+    const int h = Theme::TOUCH_MIN;
     int x = M;
-    rxPill_ = {x, topY, 80, h};
-    x += 80 + gap;
-    txPill_ = {x, topY, 150, h};
-    x += 150 + gap;
-    const int modeW = 150;
+    rxPill_ = {x, topY, 110, h};
+    x += 110 + gap;
+    txPill_ = {x, topY, 190, h};
+    x += 190 + gap;
+    const int modeW = 190;
     for (int i = 0; i < 3; ++i) {
       modePill_[i] = {x, topY, modeW, h};
       x += modeW + gap;

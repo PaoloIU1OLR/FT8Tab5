@@ -78,14 +78,37 @@ static void icomAudioSink(const int16_t *p, int n) { // chiamata dal compito di 
   }
 }
 
+// 02/12/2026: Source/curSource/running spostati QUI (prima stavano dopo
+// icomStart()/icomStop(), piu' sotto) perche' ora icomStart()/icomStop()
+// li toccano direttamente - vedi nota dentro icomStart() per il perche'.
+enum Source { SRC_NONE = 0, SRC_ICOM705_WIFI = 1, SRC_QMX_USB = 2 };
+static Source curSource = SRC_NONE;
+static bool running = false;
+
 static void icomStart() {
   dec48.begin(4, 48000.0f); // 48 kHz -> 12 kHz (ft8_lib vuole 12000 Hz, vedi ft8_engine.h)
   icomSinkOn = true;
   icom705::setAudioSink(icomAudioSink);
+  // 02/12/2026: BUG reale segnalato dall'utente ("non c'e' un tasto per
+  // abilitare la ricezione o se c'e' non si riesce a premere") - FT8Panel::
+  // onEnter() (panel_ft8.h) e il tasto RX (quando lo si riaccende) chiamano
+  // icomStart() DIRETTAMENTE, non start(Source) piu' sotto - che e' l'unico
+  // altro punto che tocca "running". Risultato: icomSinkOn diventava true
+  // (il callback veniva davvero registrato, l'audio scorreva) ma "running"
+  // restava false per sempre perche' nessuno lo impostava qui - isRunning()
+  // (letta dal tasto RX per decidere testo/colore della pillola e cosa fare
+  // al tocco) tornava sempre false: la pillola mostrava "RX off" a vita e
+  // ritoccarla richiamava solo di nuovo icomStart() (gia' attivo, nessun
+  // effetto visibile) invece di fermarlo. Fix: icomStart()/icomStop() sono
+  // ora la fonte di verita' anche per "running" e "curSource", cosi'
+  // restano coerenti sia chiamati da qui sia da start()/stop() sotto.
+  curSource = SRC_ICOM705_WIFI;
+  running = true;
 }
 static void icomStop() {
   icomSinkOn = false;
   icom705::setAudioSink(nullptr);
+  if (curSource == SRC_ICOM705_WIFI) running = false;
 }
 
 // ---------------------------------------------------------------------------
@@ -97,12 +120,9 @@ namespace qmx_todo {
 }
 
 // ---------------------------------------------------------------------------
-//  Interfaccia per ft8_engine.h
+//  Interfaccia per ft8_engine.h (Source/curSource/running ora dichiarati
+//  piu' sopra, prima di icomStart()/icomStop() - vedi nota li')
 // ---------------------------------------------------------------------------
-enum Source { SRC_NONE = 0, SRC_ICOM705_WIFI = 1, SRC_QMX_USB = 2 };
-static Source curSource = SRC_NONE;
-static bool running = false;
-
 static bool start(Source src) {
   icomStop(); qmx_todo::stop();
   ringR = ringW; // scarta quanto accumulato prima dell'avvio
