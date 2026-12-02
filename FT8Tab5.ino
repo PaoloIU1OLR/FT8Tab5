@@ -256,9 +256,8 @@ static unsigned long g_lastDrawMsB = 0;
 // reale verso il display per giro (canvas.pushSprite(0,0), gia' presente
 // a fine loop()), sempre coerente: sidebar, pannello e barra di stato sono
 // tutti nello stesso buffer nell'ordine giusto prima di quell'unico push.
-// La composizione va rifatta OGNI giro (vedi nota su fillScreen() piu' sotto,
-// dentro drawPanelInto()); il throttle che segue riguarda solo il ricalcolo
-// costoso di draw(), non la composizione.
+// La composizione va rifatta OGNI giro; il throttle che segue riguarda solo
+// il ricalcolo costoso di draw(), non la composizione.
 // IMPORTANTE: dashboard.draw() fa canvas.fillScreen() ad OGNI giro, quindi
 // "canvas" viene cancellato per intero ad ogni giro comunque - il throttle
 // sotto NON puo' riguardare la composizione su "canvas" (pc.pushSprite(&canvas,
@@ -266,28 +265,45 @@ static unsigned long g_lastDrawMsB = 0;
 // esattamente come prima). Riguarda SOLO il ricalcolo costoso di draw() (che
 // ridisegna pc da zero) - la composizione su canvas resta leggera (un memcpy
 // della sola area del pannello) e si puo' permettere di farla ad ogni giro.
-static const unsigned long kPanelRedrawIntervalMs = 120;  // ~8 Hz, pienamente reattivo al tocco
+//
+// 02/12/2026: controllato il sorgente vero e aggiornato di OLR Suite Tab5
+// (C:\Users\user\Documents\Arduino\OLR_Suite_Tab5_RTOS, non il clone piu'
+// vecchio controllato prima) - la sua drawPanelInto() usa isHeavyPanel(idx)
+// + kHeavyPanelIntervalMs (pannelli pesanti throttlati per indice: la' sono
+// Satelliti/Radar), non un virtual needsRedraw()/dirty_ generico su Panel
+// (che infatti non esiste nella sua Panel base - vedi panel_base.h). Per
+// restare coerenti in vista del merge, FT8Tab5 segue lo stesso schema: qui
+// l'unico pannello "pesante" (ridisegno continuo, waterfall/spettro) e' FT8;
+// Settaggi e' leggero e si ridisegna sempre senza throttle.
+static bool isHeavyPanel(int idx) {
+  return idx == PANEL_FT8;
+}
+static constexpr unsigned long kHeavyPanelIntervalMs = 120;   // ~8 ridisegni/secondo
 
 static void drawPanelInto(M5Canvas &pc, int panelIdx, int w, int h, int x, int y,
                            int &lastPanelIdx, unsigned long &lastDrawMs) {
   bool needResize = (pc.width() != w || pc.height() != h || !pc.getBuffer());
-  bool panelChanged = (panelIdx != lastPanelIdx);
-  bool timeIsUp = (millis() - lastDrawMs) >= kPanelRedrawIntervalMs;
-  bool shouldRecompute = needResize || panelChanged || (timeIsUp && panels[panelIdx]->needsRedraw());
-
   if (needResize) {
     pc.createSprite(w, h);
     Theme::applyFont(pc);
   }
-  if (shouldRecompute) {
+  bool panelChanged = (panelIdx != lastPanelIdx);
+  bool throttle = isHeavyPanel(panelIdx) && !needResize && !panelChanged &&
+                  (millis() - lastDrawMs < kHeavyPanelIntervalMs);
+  if (!throttle) {
     panels[panelIdx]->draw(pc);
     lastDrawMs = millis();
     lastPanelIdx = panelIdx;
   }
-  // SEMPRE, anche se draw() non e' stato rifatto sopra: "pc" contiene
-  // comunque l'ultimo contenuto valido del pannello (appena ricalcolato, o
-  // da un giro precedente) - va ricomposto dentro "canvas" a ogni giro
-  // perche' dashboard.draw() lo ha appena cancellato (vedi nota sopra).
+  // SEMPRE, anche se draw() non e' stato rifatto sopra (fix vero del
+  // "refresh continuo"/"diventa nero": vedi nota sopra) - "pc" contiene
+  // comunque l'ultimo contenuto valido del pannello e va ricomposto dentro
+  // "canvas" a ogni giro perche' dashboard.draw() lo ha appena cancellato.
+  // Il fw "vero" (OLR Suite Tab5) qui fa invece pc.pushSprite(x, y) DIRETTO
+  // sul display: in FT8Tab5 lo stesso schema causava esattamente il bug
+  // segnalato (canvas.pushSprite(0,0) a fine loop() ripassa sopra l'area del
+  // pannello appena cancellata da fillScreen), quindi qui si compone nel
+  // canvas condiviso anziche' scrivere direttamente sul display fisico.
   pc.pushSprite(&canvas, x, y);
 }
 

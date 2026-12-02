@@ -333,11 +333,12 @@ class FT8Panel : public Panel {
     (void) ev;
   }
 
-  // true se c'e' qualcosa di nuovo da ridisegnare. 02/12/2026: ora e' DAVVERO
-  // usata da FT8Tab5.ino::drawPanelInto() (vedi panel_base.h per il perche')
-  // - prima esisteva ma nessuno la consultava, quindi non aveva alcun
-  // effetto sul refresh continuo segnalato dall'utente.
-  bool needsRedraw() const override { return dirty_; }
+  // 02/12/2026: rimosso il needsRedraw() override che stava qui (vedi
+  // panel_base.h: Panel non ha piu' questo virtual, per restare coerenti con
+  // OLR Suite Tab5 - il fw "vero" in cui FT8Tab5 va integrato - che throttla
+  // i pannelli pesanti per indice (isHeavyPanel() in FT8Tab5.ino), non via un
+  // metodo generico interrogato dal pannello stesso. dirty_ resta per uso
+  // interno (vedi draw(), sotto) ma non e' piu' esposto all'esterno.
 
  private:
   // Pulsanti footer alti quanto Theme::TOUCH_MIN (64 px) + margine per il

@@ -39,15 +39,11 @@ public:
   // Character quando un campo e' in editing - vedi keyboard.h)
   virtual void onKey(const KeyEvent &ev) {}
 
-  // 02/12/2026: aggiunto su segnalazione dell'utente dopo il primo avvio su
-  // hardware reale ("quando clicco su ft8 o impostazioni ho refresh continui
-  // della schermata centrale... lo rende inusabile") - FT8Tab5.ino chiamava
-  // draw() del pannello attivo ad OGNI giro di loop() (circa ogni 20ms, ~50
-  // volte al secondo), incondizionatamente: FT8Panel aveva gia' un dirty_
-  // interno ma non veniva mai consultato da nessuno. Default true (nessun
-  // cambiamento di comportamento per i pannelli che non hanno un vero stato
-  // "sporco/pulito", es. SettingsPanel) - FT8Tab5.ino li ridisegna comunque,
-  // ma solo al ritmo limitato di kPanelRedrawIntervalMs invece che ad ogni
-  // giro (vedi drawPanelInto()), cosi' anche loro smettono di "sfarfallare".
-  virtual bool needsRedraw() const { return true; }
+  // 02/12/2026: NON aggiunto un needsRedraw()/dirty_ generico qui (c'era,
+  // poi tolto di nuovo nella stessa giornata): OLR Suite Tab5 (il firmware
+  // "vero" dentro cui FT8Tab5 va integrato, vedi FT8Tab5.ino) non ha questo
+  // concetto nella sua Panel - throttla solo i pannelli "pesanti" per indice
+  // (isHeavyPanel() in quel .ino, es. Satelliti/Radar) dentro drawPanelInto().
+  // Per restare coerenti ed evitare di dover riconciliare due schemi diversi
+  // al momento del merge, FT8Tab5.ino segue lo stesso schema (vedi li').
 };
